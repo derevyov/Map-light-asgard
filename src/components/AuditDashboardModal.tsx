@@ -937,28 +937,28 @@ export const AuditDashboardModal: React.FC<AuditDashboardModalProps> = ({
               {(() => {
                 const maxQ = Math.max(
                   1,
-                  ...outageAnalytics.unluckyQueues.map((r) => r.totalOffHours)
+                  ...outageAnalytics.pairedUnluckyQueues.map((r) => r.totalOffHours)
                 );
                 return (
-                  <div className="space-y-1.5">
-                    {outageAnalytics.unluckyQueues.map((row) => {
+                  <div className="space-y-2">
+                    {outageAnalytics.pairedUnluckyQueues.map((row) => {
                       const pct =
                         row.totalOffHours > 0
                           ? Math.max(4, (row.totalOffHours / maxQ) * 100)
                           : 0;
                       const barCls =
-                        row.rank <= 3
+                        row.rank <= 2
                           ? 'bg-red-600 dark:bg-red-500'
-                          : row.rank <= 8
+                          : row.rank <= 4
                           ? 'bg-amber-500'
                           : 'bg-emerald-600 dark:bg-emerald-500';
                       return (
                         <div
-                          key={row.queue}
+                          key={row.group}
                           className="flex items-center gap-2 text-[11px] font-mono tabular-nums"
                         >
-                          <span className="w-9 font-semibold text-slate-800 dark:text-slate-200 shrink-0">
-                            {formatSubqueue(row.queue)}
+                          <span className="w-20 font-semibold text-slate-800 dark:text-slate-200 shrink-0">
+                            Ч.{row.group} ({row.pairLabel.replace(' / ', '/')})
                           </span>
                           <div className="flex-1 h-2.5 rounded-xs bg-slate-100 dark:bg-slate-800 overflow-hidden">
                             <div
@@ -966,7 +966,7 @@ export const AuditDashboardModal: React.FC<AuditDashboardModalProps> = ({
                               style={{ width: `${pct}%` }}
                             />
                           </div>
-                          <span className="w-16 text-right text-slate-700 dark:text-slate-300 shrink-0">
+                          <span className="w-14 text-right text-slate-700 dark:text-slate-300 shrink-0">
                             {row.totalOffHours} год
                           </span>
                         </div>

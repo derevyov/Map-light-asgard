@@ -52,6 +52,7 @@ import {
   deleteSharedTransfer,
   deleteUserRoleRecord,
   getFirebaseIdToken,
+  LinkedTelegramPref,
   loadAuditVisitArchives,
   loadCloudAnalyticsArchive,
   logSharedAuditEvent,
@@ -59,6 +60,7 @@ import {
   saveSharedOverride,
   saveUserFavoritesPref,
   saveUserHomePref,
+  saveUserLinkedTelegramPref,
   setUserBanStatus,
   signInWithGoogle,
   signOutUser,
@@ -281,6 +283,27 @@ export default function App() {
   const [telegramSessionToken, setTelegramSessionToken] = useState<string | null>(null);
   const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
 
+  // Google <-> Telegram account link state (for cross-device & Telegram Bot favorites sync)
+  const [linkedTelegram, setLinkedTelegram] = useState<{
+    telegramId: number;
+    telegramUsername?: string | null;
+    telegramFirstName?: string | null;
+    linkProof?: string;
+  } | null>(null);
+  const [linkedGoogleFromTg, setLinkedGoogleFromTg] = useState<{
+    email: string;
+    name?: string | null;
+  } | null>(null);
+  const [linkCodeInfo, setLinkCodeInfo] = useState<{
+    code: string;
+    deepLinkUrl: string;
+    expiresInSec: number;
+  } | null>(null);
+  const [linkBusy, setLinkBusy] = useState<boolean>(false);
+  const cloudLinkedTgRef = useRef<LinkedTelegramPref | null>(null);
+  const tgHydratedTokenRef = useRef<string | null>(null);
+  const [tgHydratedReady, setTgHydratedReady] = useState<boolean>(false);
+
   // Firebase Auth, RBAC & Cloud Firestore state
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [myRoleRecord, setMyRoleRecord] = useState<UserRoleRecord | null>(null);
@@ -331,18 +354,47 @@ export default function App() {
   const [dataSourceLabel, setDataSourceLabel] = useState<string>('Базовий довідник ДПЕМ');
   const [isPolling, setIsPolling] = useState<boolean>(false);
 
-  // Selection & timeline state
+  // Selection & timeline state (always opens on current local date & time)
   const availableDates = useMemo(
     () => Object.keys(scheduleByDate).sort().reverse(),
     [scheduleByDate]
   );
-  const [selectedDate, setSelectedDate] = useState<string>(() =>
-    pickPreferredDate(fallbackSeed.scheduleByDate)
-  );
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayIsoDate());
   const userPickedDateRef = useRef<boolean>(false);
+  const userPickedSlotRef = useRef<boolean>(false);
   const [customShiftSlots, setCustomShiftSlots] = useState<number | null>(null);
   const [timeSlot, setTimeSlot] = useState<number>(() => getCurrentHalfHourSlot());
+  const [nowClock, setNowClock] = useState<string>(() =>
+    new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' })
+  );
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+
+  // Keep current local clock, today's date & half-hour slot fresh while user hasn't picked a manual date/slot
+  useEffect(() => {
+    const syncNow = () => {
+      const now = new Date();
+      setNowClock(now.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' }));
+      if (!userPickedDateRef.current) {
+        const today = getTodayIsoDate();
+        setSelectedDate((prev) => (prev === today ? prev : today));
+      }
+      if (!userPickedSlotRef.current && !isPlaying) {
+        const curSlot = getCurrentHalfHourSlot();
+        setTimeSlot((prev) => (prev === curSlot ? prev : curSlot));
+      }
+    };
+    const interval = window.setInterval(syncNow, 30_000);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') syncNow();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', syncNow);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', syncNow);
+    };
+  }, [isPlaying]);
 
   // Filters & Mobile toolbar collapse
   const [selectedQueue, setSelectedQueue] = useState<SubqueueId | null>(null);
@@ -876,57 +928,324 @@ export default function App() {
   useEffect(() => {
     if (!authUser) {
       cloudFavsHydratedUidRef.current = null;
+      cloudLinkedTgRef.current = null;
+      setLinkedTelegram(null);
+      setLinkCodeInfo(null);
       return;
     }
     const uid = authUser.uid;
-    const unsub = subscribeUserPrefs(uid, ({ myHomeKey: savedHome, favorites: cloudFavs }) => {
-      if (savedHome) {
-        setMyHomeKey(savedHome);
-        try {
-          localStorage.setItem(LS_MY_HOME, savedHome);
-        } catch {
-          // ignore
-        }
-        triggerDiffRender('Синхронізація Мій дім');
-      }
-
-      const isFirstHydration = cloudFavsHydratedUidRef.current !== uid;
-      cloudFavsHydratedUidRef.current = uid;
-
-      if (cloudFavs === null) {
-        // First time this account syncs favorites: push any existing local favorites to Firestore
-        const local = favoritesLatestRef.current;
-        if (local.length > 0) {
-          void saveUserFavoritesPref(uid, local, savedHome || myHomeKeyLatestRef.current || '').catch(
-            () => {}
+    const unsub = subscribeUserPrefs(
+      uid,
+      ({ myHomeKey: savedHome, favorites: cloudFavs, linkedTelegram: cloudLinkedTg }) => {
+        cloudLinkedTgRef.current = cloudLinkedTg;
+        if (cloudLinkedTg) {
+          setLinkedTelegram((prev) =>
+            prev && prev.telegramId === cloudLinkedTg.telegramId
+              ? { ...prev, linkProof: prev.linkProof || cloudLinkedTg.linkProof }
+              : {
+                  telegramId: cloudLinkedTg.telegramId,
+                  telegramUsername: cloudLinkedTg.telegramUsername || null,
+                  telegramFirstName: cloudLinkedTg.telegramFirstName || null,
+                  linkProof: cloudLinkedTg.linkProof,
+                }
           );
+        }
+
+        if (savedHome) {
+          setMyHomeKey(savedHome);
+          try {
+            localStorage.setItem(LS_MY_HOME, savedHome);
+          } catch {
+            // ignore
+          }
+          triggerDiffRender('Синхронізація Мій дім');
+        }
+
+        const isFirstHydration = cloudFavsHydratedUidRef.current !== uid;
+        cloudFavsHydratedUidRef.current = uid;
+
+        if (cloudFavs === null) {
+          // First time this account syncs favorites: push any existing local favorites to Firestore
+          const local = favoritesLatestRef.current;
+          if (local.length > 0) {
+            void saveUserFavoritesPref(
+              uid,
+              local,
+              savedHome || myHomeKeyLatestRef.current || ''
+            ).catch(() => {});
+          }
+          return;
+        }
+
+        if (isFirstHydration) {
+          // Merge union on initial sign-in so locally starred items before sign-in are preserved
+          const local = favoritesLatestRef.current;
+          const cloudKeys = new Set(cloudFavs.map((f) => f.key));
+          const localOnly = local.filter((f) => !cloudKeys.has(f.key));
+          const mergedFavs = [...cloudFavs, ...localOnly].slice(0, 30);
+          setFavorites(mergedFavs);
+          void persistFavoritesToBrowserDb(mergedFavs);
+          if (localOnly.length > 0) {
+            void saveUserFavoritesPref(
+              uid,
+              mergedFavs,
+              savedHome || myHomeKeyLatestRef.current || ''
+            ).catch(() => {});
+          }
+        } else {
+          // Subsequent live updates from another device on the same account
+          setFavorites(cloudFavs);
+          void persistFavoritesToBrowserDb(cloudFavs);
+        }
+      }
+    );
+    return () => unsub();
+  }, [authUser, triggerDiffRender]);
+
+  // Check & restore Google <-> Telegram account link status on server
+  const refreshAccountLinkStatus = useCallback(async () => {
+    if (!authUser) return;
+    try {
+      const fbToken = await getFirebaseIdToken();
+      if (!fbToken) return;
+      const res = await fetch('/api/account/link-status', {
+        cache: 'no-store',
+        headers: { 'X-Firebase-Token': fbToken },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        linked?: boolean;
+        link?: {
+          telegramId: number;
+          telegramUsername?: string | null;
+          telegramFirstName?: string | null;
+          linkedAt?: string;
+          linkProof?: string;
+        };
+        fullFavorites?: FavoriteAddress[];
+        myHomeKey?: string | null;
+      };
+
+      if (data.linked && data.link) {
+        const lnk = data.link;
+        setLinkedTelegram({
+          telegramId: lnk.telegramId,
+          telegramUsername: lnk.telegramUsername || null,
+          telegramFirstName: lnk.telegramFirstName || null,
+          linkProof: lnk.linkProof,
+        });
+        setLinkCodeInfo(null);
+
+        // Persist signed linkProof in Firestore so the link survives Render restarts
+        if (
+          lnk.linkProof &&
+          (cloudLinkedTgRef.current?.telegramId !== lnk.telegramId ||
+            cloudLinkedTgRef.current?.linkProof !== lnk.linkProof)
+        ) {
+          const pref: LinkedTelegramPref = {
+            telegramId: lnk.telegramId,
+            ...(lnk.telegramUsername ? { telegramUsername: lnk.telegramUsername } : {}),
+            ...(lnk.telegramFirstName ? { telegramFirstName: lnk.telegramFirstName } : {}),
+            linkProof: lnk.linkProof,
+          };
+          cloudLinkedTgRef.current = pref;
+          void saveUserLinkedTelegramPref(authUser.uid, pref).catch(() => {});
+        }
+
+        // Merge any favorites created in Telegram Mini App back into Google account
+        if (Array.isArray(data.fullFavorites) && data.fullFavorites.length > 0) {
+          const current = favoritesLatestRef.current;
+          const existingKeys = new Set(current.map((f) => f.key));
+          const incomingNew = data.fullFavorites.filter((f) => f && f.key && !existingKeys.has(f.key));
+          if (incomingNew.length > 0) {
+            const merged = [...current, ...incomingNew].slice(0, 30);
+            setFavorites(merged);
+            void persistFavoritesToBrowserDb(merged);
+            void saveUserFavoritesPref(
+              authUser.uid,
+              merged,
+              myHomeKeyLatestRef.current || data.myHomeKey || ''
+            ).catch(() => {});
+          }
+        }
+        if (data.myHomeKey && !myHomeKeyLatestRef.current) {
+          setMyHomeKey(data.myHomeKey);
+          try {
+            localStorage.setItem(LS_MY_HOME, data.myHomeKey);
+          } catch {
+            // ignore
+          }
+          void saveUserHomePref(authUser.uid, data.myHomeKey).catch(() => {});
         }
         return;
       }
 
-      if (isFirstHydration) {
-        // Merge union on initial sign-in so locally starred items before sign-in are preserved
-        const local = favoritesLatestRef.current;
-        const cloudKeys = new Set(cloudFavs.map((f) => f.key));
-        const localOnly = local.filter((f) => !cloudKeys.has(f.key));
-        const mergedFavs = [...cloudFavs, ...localOnly].slice(0, 30);
-        setFavorites(mergedFavs);
-        void persistFavoritesToBrowserDb(mergedFavs);
-        if (localOnly.length > 0) {
-          void saveUserFavoritesPref(
-            uid,
-            mergedFavs,
-            savedHome || myHomeKeyLatestRef.current || ''
-          ).catch(() => {});
+      // Server doesn't have the link (e.g. after container restart) — restore from signed Firestore proof!
+      const savedCloud = cloudLinkedTgRef.current;
+      if (savedCloud?.telegramId && savedCloud?.linkProof) {
+        const restoreRes = await fetch('/api/account/link-telegram/restore', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Firebase-Token': fbToken,
+          },
+          body: JSON.stringify({
+            telegramId: savedCloud.telegramId,
+            telegramUsername: savedCloud.telegramUsername,
+            telegramFirstName: savedCloud.telegramFirstName,
+            linkProof: savedCloud.linkProof,
+          }),
+        });
+        if (restoreRes.ok) {
+          const rData = (await restoreRes.json()) as {
+            ok?: boolean;
+            link?: {
+              telegramId: number;
+              telegramUsername?: string | null;
+              telegramFirstName?: string | null;
+              linkProof?: string;
+            };
+          };
+          if (rData.ok && rData.link) {
+            setLinkedTelegram(rData.link);
+            return;
+          }
         }
-      } else {
-        // Subsequent live updates from another device on the same account
-        setFavorites(cloudFavs);
-        void persistFavoritesToBrowserDb(cloudFavs);
       }
-    });
-    return () => unsub();
-  }, [authUser, triggerDiffRender]);
+
+      setLinkedTelegram(null);
+    } catch {
+      // ignore transient network errors
+    }
+  }, [authUser]);
+
+  useEffect(() => {
+    if (!authUser) return;
+    void refreshAccountLinkStatus();
+  }, [authUser, refreshAccountLinkStatus]);
+
+  // Auto-poll link status every 4s while user is confirming the 1-time code in Telegram
+  useEffect(() => {
+    if (!authUser || !linkCodeInfo) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshAccountLinkStatus();
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [authUser, linkCodeInfo, refreshAccountLinkStatus]);
+
+  const handleStartLinkTelegram = useCallback(async () => {
+    if (!authUser) {
+      showToast('Спочатку увійдіть через Google', 'warn');
+      return;
+    }
+    setLinkBusy(true);
+    try {
+      const fbToken = await getFirebaseIdToken();
+      if (!fbToken) {
+        showToast('Не вдалося підтвердити сесію Google', 'warn');
+        return;
+      }
+      const res = await fetch('/api/account/link-telegram/start', {
+        method: 'POST',
+        headers: { 'X-Firebase-Token': fbToken },
+      });
+      if (!res.ok) {
+        showToast('Не вдалося згенерувати код привʼязки', 'warn');
+        return;
+      }
+      const data = (await res.json()) as {
+        code: string;
+        deepLinkUrl: string;
+        expiresInSec: number;
+      };
+      setLinkCodeInfo(data);
+      showToast('Код привʼязки створено — відкрийте Telegram-бот і натисніть Start');
+    } catch {
+      showToast('Помилка зʼєднання з сервером', 'warn');
+    } finally {
+      setLinkBusy(false);
+    }
+  }, [authUser, showToast]);
+
+  const handleDirectLinkTelegram = useCallback(async () => {
+    if (!authUser || !telegramSessionToken) return;
+    setLinkBusy(true);
+    try {
+      const fbToken = await getFirebaseIdToken();
+      if (!fbToken) return;
+      const res = await fetch('/api/account/link-telegram/direct', {
+        method: 'POST',
+        headers: {
+          'X-Firebase-Token': fbToken,
+          Authorization: `Bearer ${telegramSessionToken}`,
+        },
+      });
+      if (!res.ok) {
+        showToast('Не вдалося звʼязати Google та Telegram', 'warn');
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        link?: {
+          telegramId: number;
+          telegramUsername?: string | null;
+          telegramFirstName?: string | null;
+          linkedAt?: string;
+          linkProof?: string;
+        };
+      };
+      if (data.ok && data.link) {
+        setLinkedTelegram(data.link);
+        setLinkCodeInfo(null);
+        setLinkedGoogleFromTg({
+          email: authUser.email || '',
+          name: authUser.displayName || null,
+        });
+        if (data.link.linkProof) {
+          const pref: LinkedTelegramPref = {
+            telegramId: data.link.telegramId,
+            ...(data.link.telegramUsername ? { telegramUsername: data.link.telegramUsername } : {}),
+            ...(data.link.telegramFirstName ? { telegramFirstName: data.link.telegramFirstName } : {}),
+            linkProof: data.link.linkProof,
+          };
+          cloudLinkedTgRef.current = pref;
+          void saveUserLinkedTelegramPref(authUser.uid, pref).catch(() => {});
+        }
+        showToast('Google та Telegram успішно звʼязано! Обрані синхронізуються');
+      }
+    } catch {
+      showToast('Помилка привʼязки акаунтів', 'warn');
+    } finally {
+      setLinkBusy(false);
+    }
+  }, [authUser, telegramSessionToken, showToast]);
+
+  const handleUnlinkTelegram = useCallback(async () => {
+    setLinkBusy(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (authUser) {
+        const fbToken = await getFirebaseIdToken();
+        if (fbToken) headers['X-Firebase-Token'] = fbToken;
+      }
+      if (telegramSessionToken) {
+        headers.Authorization = `Bearer ${telegramSessionToken}`;
+      }
+      await fetch('/api/account/link-telegram', { method: 'DELETE', headers }).catch(() => {});
+      if (authUser) {
+        cloudLinkedTgRef.current = null;
+        void saveUserLinkedTelegramPref(authUser.uid, null).catch(() => {});
+      }
+      setLinkedTelegram(null);
+      setLinkedGoogleFromTg(null);
+      setLinkCodeInfo(null);
+      showToast('Звʼязку Google ↔ Telegram вимкнено');
+    } finally {
+      setLinkBusy(false);
+    }
+  }, [authUser, telegramSessionToken, showToast]);
 
   // Merge cloud + local state (shared Firestore takes precedence)
   const mergedTransfers = useMemo(() => {
@@ -1112,10 +1431,8 @@ export default function App() {
     void syncCloudAnalyticsArchive(daysWithMasks);
   }, [isSuperAdmin, cloudConnected, analyticsArchive.days]);
 
-  // Sync resolved favorites to Telegram bot backend whenever signed in via Telegram
-  const lastTgFavSyncSigRef = useRef<string>('');
-  useEffect(() => {
-    if (!telegramSessionToken) return;
+  // Build resolved favorites payload for Telegram Bot (/fav, /plan) & Mini App sync
+  const buildBotFavoritesPayload = useCallback(() => {
     const buildingByKey = new Map<string, BuildingRecord>();
     for (const b of buildings) buildingByKey.set(b.key, b);
     const manualByKey = new Map<string, ManualPoint>();
@@ -1185,10 +1502,77 @@ export default function App() {
       }
     }
 
-    const sig = JSON.stringify(payloadItems);
+    return payloadItems.slice(0, 15);
+  }, [buildings, mergedManualPoints, resolverCtx, favorites, myHomeKey]);
+
+  // Hydrate Telegram Mini App with Website/Google-synced favorites on Telegram session start
+  useEffect(() => {
+    if (!telegramSessionToken) {
+      tgHydratedTokenRef.current = null;
+      setTgHydratedReady(false);
+      setLinkedGoogleFromTg(null);
+      return;
+    }
+    if (tgHydratedTokenRef.current === telegramSessionToken) return;
+    tgHydratedTokenRef.current = telegramSessionToken;
+    setTgHydratedReady(false);
+
+    let cancelled = false;
+    void fetch('/api/telegram/favorites', {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${telegramSessionToken}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            fullFavorites?: FavoriteAddress[];
+            myHomeKey?: string | null;
+            linkedGoogle?: { email: string; name?: string | null } | null;
+          } | null
+        ) => {
+          if (cancelled || !data) return;
+          setLinkedGoogleFromTg(data.linkedGoogle || null);
+
+          if (Array.isArray(data.fullFavorites) && data.fullFavorites.length > 0) {
+            const local = favoritesLatestRef.current;
+            const serverKeys = new Set(data.fullFavorites.map((f) => f.key));
+            const localOnly = local.filter((f) => !serverKeys.has(f.key));
+            const merged = [...data.fullFavorites, ...localOnly].slice(0, 30);
+            setFavorites(merged);
+            void persistFavoritesToBrowserDb(merged);
+          }
+          if (data.myHomeKey && !myHomeKeyLatestRef.current) {
+            setMyHomeKey(data.myHomeKey);
+            try {
+              localStorage.setItem(LS_MY_HOME, data.myHomeKey);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      )
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setTgHydratedReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [telegramSessionToken]);
+
+  // Sync resolved favorites to Telegram bot backend whenever signed in via Telegram
+  const lastTgFavSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!telegramSessionToken || !tgHydratedReady) return;
+    const payloadItems = buildBotFavoritesPayload();
+    const sig = JSON.stringify({ b: payloadItems, f: favorites, h: myHomeKey });
     if (sig === lastTgFavSyncSigRef.current) return;
     // Do not overwrite bot-picked queues with an empty Mini App list on initial load
-    if (payloadItems.length === 0 && lastTgFavSyncSigRef.current === '') return;
+    if (payloadItems.length === 0 && favorites.length === 0 && lastTgFavSyncSigRef.current === '') {
+      return;
+    }
     lastTgFavSyncSigRef.current = sig;
 
     void fetch('/api/telegram/favorites', {
@@ -1197,17 +1581,55 @@ export default function App() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${telegramSessionToken}`,
       },
-      body: JSON.stringify({ favorites: payloadItems.slice(0, 15) }),
+      body: JSON.stringify({
+        favorites: payloadItems,
+        fullFavorites: favorites,
+        myHomeKey,
+      }),
     }).catch(() => {
       // Non-blocking sync
     });
-  }, [telegramSessionToken, favorites, myHomeKey, buildings, mergedManualPoints, resolverCtx]);
+  }, [telegramSessionToken, tgHydratedReady, buildBotFavoritesPayload, favorites, myHomeKey]);
+
+  // Sync Website Google favorites -> linked Telegram ID (so Telegram Bot & Mini App match Website 1-to-1!)
+  const lastGoogleToTgSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!authUser || !linkedTelegram?.telegramId) return;
+    const payloadItems = buildBotFavoritesPayload();
+    const sig = JSON.stringify({
+      tg: linkedTelegram.telegramId,
+      b: payloadItems,
+      f: favorites,
+      h: myHomeKey,
+    });
+    if (sig === lastGoogleToTgSyncSigRef.current) return;
+    if (payloadItems.length === 0 && favorites.length === 0 && lastGoogleToTgSyncSigRef.current === '') {
+      return;
+    }
+    lastGoogleToTgSyncSigRef.current = sig;
+
+    void getFirebaseIdToken().then((fbToken) => {
+      if (!fbToken) return;
+      return fetch('/api/account/sync-favorites', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Token': fbToken,
+        },
+        body: JSON.stringify({
+          favorites: payloadItems,
+          fullFavorites: favorites,
+          myHomeKey,
+        }),
+      }).catch(() => {});
+    });
+  }, [authUser, linkedTelegram, buildBotFavoritesPayload, favorites, myHomeKey]);
 
   const computedOutageAnalytics = useMemo(
     () =>
       computeOutageAnalytics({
         window: analyticsWindow,
-        includeSwitches: mergedLightDark,
+        includeSwitches: false,
         archive: analyticsArchive,
         scheduleByDate,
         feederRows,
@@ -1221,7 +1643,6 @@ export default function App() {
       }),
     [
       analyticsWindow,
-      mergedLightDark,
       analyticsArchive,
       scheduleByDate,
       feederRows,
@@ -1287,8 +1708,10 @@ export default function App() {
 
       if (force) {
         setIsPlaying(false);
-        setTimeSlot(getCurrentHalfHourSlot());
         userPickedDateRef.current = false;
+        userPickedSlotRef.current = false;
+        setSelectedDate(getTodayIsoDate());
+        setTimeSlot(getCurrentHalfHourSlot());
       }
 
       setIsPolling(true);
@@ -1300,14 +1723,13 @@ export default function App() {
         if (data.scheduleByDate && Object.keys(data.scheduleByDate).length > 0) {
           const nextSchedule = data.scheduleByDate;
           setScheduleByDate(nextSchedule);
-          const preferred = pickPreferredDate(nextSchedule);
+          const today = getTodayIsoDate();
           setSelectedDate((prev) => {
-            if (force) return preferred;
-            if (nextSchedule[prev]) return prev;
+            if (force) return today;
             if (userPickedDateRef.current && /^\d{4}-\d{2}-\d{2}$/.test(prev)) {
               return prev;
             }
-            return preferred;
+            return today;
           });
         }
         if (Array.isArray(data.feederRows) && data.feederRows.length > 0) {
@@ -2476,51 +2898,77 @@ export default function App() {
             </button>
           </div>
 
-          {/* 48-Slot Time Slider */}
-          <div className="flex items-center gap-2 flex-1 min-w-[220px]">
-            <span className="font-mono text-xs sm:text-sm font-bold text-sky-600 dark:text-sky-400 tabular-nums whitespace-nowrap min-w-[100px] sm:min-w-[114px]">
-              {formatSlotTime(timeSlot)}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={47}
-              step={1}
-              value={timeSlot}
-              onChange={(e) => {
-                setTimeSlot(Number(e.target.value));
-                triggerDiffRender('Повзунок часу');
+          {/* Always-visible Date & Calendar + Current Time + 48-Slot Time Slider (Desktop, Mobile & Telegram Mini App) */}
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
+            <CalendarDatePicker
+              selectedDate={selectedDate}
+              availableDates={availableDates}
+              allowForecast
+              compact
+              isForecastDate={Boolean(selectedDayForecast?.isForecast)}
+              onSelectDate={(dt) => {
+                userPickedDateRef.current = dt !== getTodayIsoDate();
+                setSelectedDate(dt);
+                triggerDiffRender(`Дата ${dt}`);
               }}
-              className="dpem-slider flex-1"
-              aria-label="Часовий слот (48 інтервалів по 30 хвилин)"
             />
-            <button
-              type="button"
-              onClick={() => {
-                setIsPlaying(false);
-                setTimeSlot(getCurrentHalfHourSlot());
-                userPickedDateRef.current = false;
-                setSelectedDate(pickPreferredDate(scheduleByDate));
-                triggerDiffRender('Поточний час');
-              }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
-            >
-              <Clock className="w-3 h-3 text-sky-600 dark:text-sky-400" />
-              <span className="hidden xs:inline sm:inline">Зараз</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsPlaying((p) => !p)}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                isPlaying
-                  ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
-              }`}
-              aria-label={isPlaying ? 'Пауза' : 'Автопрокрутка дня'}
-            >
-              {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-              <span className="hidden sm:inline">{isPlaying ? 'Пауза' : 'День'}</span>
-            </button>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-[185px]">
+              <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0">
+                <span className="font-mono text-xs sm:text-sm font-bold text-sky-600 dark:text-sky-400 tabular-nums">
+                  {formatSlotTime(timeSlot)}
+                </span>
+                <span
+                  className="hidden xs:inline-flex sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 font-mono text-[10px] text-slate-600 dark:text-slate-300 tabular-nums"
+                  title="Поточний локальний час"
+                >
+                  {nowClock}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={47}
+                step={1}
+                value={timeSlot}
+                onChange={(e) => {
+                  userPickedSlotRef.current = true;
+                  setTimeSlot(Number(e.target.value));
+                  triggerDiffRender('Повзунок часу');
+                }}
+                className="dpem-slider flex-1"
+                aria-label="Часовий слот (48 інтервалів по 30 хвилин)"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setIsPlaying(false);
+                  userPickedDateRef.current = false;
+                  userPickedSlotRef.current = false;
+                  setSelectedDate(getTodayIsoDate());
+                  setTimeSlot(getCurrentHalfHourSlot());
+                  triggerDiffRender('Поточний час');
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+                title="Повернутись до сьогоднішньої дати та поточного часу"
+              >
+                <Clock className="w-3 h-3 text-sky-600 dark:text-sky-400" />
+                <span className="hidden xs:inline sm:inline">Зараз</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsPlaying((p) => !p)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  isPlaying
+                    ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                }`}
+                aria-label={isPlaying ? 'Пауза' : 'Автопрокрутка дня'}
+              >
+                {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                <span className="hidden sm:inline">{isPlaying ? 'Пауза' : 'День'}</span>
+              </button>
+            </div>
           </div>
 
           {/* Secondary Dropdown Filters (collapsible on mobile to keep map viewport >=80%) */}
@@ -2529,18 +2977,6 @@ export default function App() {
               mobileFiltersOpen ? 'flex w-full' : 'hidden md:flex'
             } flex-wrap items-center gap-1.5 sm:gap-2`}
           >
-            <CalendarDatePicker
-              selectedDate={selectedDate}
-              availableDates={availableDates}
-              allowForecast
-              isForecastDate={Boolean(selectedDayForecast?.isForecast)}
-              onSelectDate={(dt) => {
-                userPickedDateRef.current = true;
-                setSelectedDate(dt);
-                triggerDiffRender(`Дата ${dt}`);
-              }}
-            />
-
             <select
               value={selectedFeeder}
               onChange={(e) => {
@@ -2710,6 +3146,22 @@ export default function App() {
           shiftModel={shiftModel}
           customShiftSlots={customShiftSlots}
           onChangeCustomShiftSlots={setCustomShiftSlots}
+          telegramSyncLabel={
+            linkedTelegram
+              ? `Синхронізовано з TG ${
+                  linkedTelegram.telegramUsername
+                    ? `@${linkedTelegram.telegramUsername}`
+                    : `ID ${linkedTelegram.telegramId}`
+                }`
+              : linkedGoogleFromTg
+              ? `Синхронізовано з ${linkedGoogleFromTg.email}`
+              : null
+          }
+          onOpenTelegramLink={() => {
+            setActivePage('map');
+            setSidebarTab('overview');
+            setMobileSidebarOpen(true);
+          }}
         />
       )}
 
@@ -3003,6 +3455,14 @@ export default function App() {
             triggerTelegramHaptic('light');
             openCurrentUrlInExternalBrowser();
           }}
+          linkedTelegram={linkedTelegram}
+          linkedGoogleFromTg={linkedGoogleFromTg}
+          linkCodeInfo={linkCodeInfo}
+          linkBusy={linkBusy}
+          onStartLinkTelegram={() => void handleStartLinkTelegram()}
+          onDirectLinkTelegram={() => void handleDirectLinkTelegram()}
+          onUnlinkTelegram={() => void handleUnlinkTelegram()}
+          onCheckLinkStatus={() => void refreshAccountLinkStatus()}
         />
       </main>
 

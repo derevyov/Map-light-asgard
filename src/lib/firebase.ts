@@ -402,17 +402,52 @@ function decodeFavoritePref(raw: string, idx: number): FavoriteAddress | null {
   };
 }
 
-// Private per-user preferences sync ("My Home" + Favorites across devices on the same account)
+export interface LinkedTelegramPref {
+  telegramId: number;
+  telegramUsername?: string;
+  telegramFirstName?: string;
+  linkProof: string;
+}
+
+function encodeLinkedTelegramPref(link: LinkedTelegramPref): string {
+  const safeUser = (link.telegramUsername || '').replace(/[|\r\n]+/g, '').slice(0, 48);
+  const safeName = (link.telegramFirstName || '').replace(/[|\r\n]+/g, ' ').trim().slice(0, 48);
+  const safeProof = link.linkProof.replace(/[^a-fA-F0-9]/g, '').slice(0, 64);
+  return `${link.telegramId}|${safeUser}|${safeName}|${safeProof}`.slice(0, 200);
+}
+
+function decodeLinkedTelegramPref(raw: unknown): LinkedTelegramPref | null {
+  if (typeof raw !== 'string' || !raw.includes('|')) return null;
+  const parts = raw.split('|');
+  if (parts.length < 4) return null;
+  const telegramId = Number(parts[0]);
+  const linkProof = (parts[3] || '').trim();
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0 || !/^[a-f0-9]{32}$/i.test(linkProof)) {
+    return null;
+  }
+  return {
+    telegramId,
+    telegramUsername: parts[1]?.trim() || undefined,
+    telegramFirstName: parts[2]?.trim() || undefined,
+    linkProof,
+  };
+}
+
+// Private per-user preferences sync ("My Home" + Favorites + Telegram Link across devices on the same account)
 export function subscribeUserPrefs(
   uid: string,
-  onData: (prefs: { myHomeKey: string | null; favorites: FavoriteAddress[] | null }) => void
+  onData: (prefs: {
+    myHomeKey: string | null;
+    favorites: FavoriteAddress[] | null;
+    linkedTelegram: LinkedTelegramPref | null;
+  }) => void
 ): Unsubscribe {
   const path = `userPrefs/${uid}`;
   return onSnapshot(
     doc(db, 'userPrefs', uid),
     (snap) => {
       if (!snap.exists()) {
-        onData({ myHomeKey: null, favorites: null });
+        onData({ myHomeKey: null, favorites: null, linkedTelegram: null });
         return;
       }
       const data = snap.data();
@@ -431,7 +466,8 @@ export function subscribeUserPrefs(
         });
         favorites = decoded;
       }
-      onData({ myHomeKey: key, favorites });
+      const linkedTelegram = decodeLinkedTelegramPref(data?.linkedTelegram);
+      onData({ myHomeKey: key, favorites, linkedTelegram });
     },
     (error) => {
       handleFirestoreError(error, OperationType.GET, path);
@@ -479,6 +515,33 @@ export async function saveUserFavoritesPref(
       await setDoc(ref, {
         myHomeKey: fallbackHomeKey.slice(0, 160),
         favorites: encoded,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveUserLinkedTelegramPref(
+  uid: string,
+  linked: LinkedTelegramPref | null,
+  fallbackHomeKey = ''
+): Promise<void> {
+  const path = `userPrefs/${uid}`;
+  const ref = doc(db, 'userPrefs', uid);
+  const encoded = linked ? encodeLinkedTelegramPref(linked) : '';
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      await updateDoc(ref, {
+        linkedTelegram: encoded,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        myHomeKey: fallbackHomeKey.slice(0, 160),
+        linkedTelegram: encoded,
         updatedAt: serverTimestamp(),
       });
     }

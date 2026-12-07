@@ -298,15 +298,18 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // Validation Blueprint: UserPreference (Private PII: home address & favorites)
+    // Validation Blueprint: UserPreference (Private PII: home address, favorites & Telegram link)
     function isValidUserPref(data) {
       return data.keys().hasAll(['myHomeKey', 'updatedAt']) &&
-        data.keys().hasOnly(['myHomeKey', 'favorites', 'updatedAt']) &&
+        data.keys().hasOnly(['myHomeKey', 'favorites', 'linkedTelegram', 'updatedAt']) &&
         data.myHomeKey is string && data.myHomeKey.size() <= 160 &&
         (!('favorites' in data) || (
           data.favorites is list &&
           data.favorites.size() <= 30 &&
           (data.favorites.size() == 0 || (data.favorites[0] is string && data.favorites[0].size() <= 320))
+        )) &&
+        (!('linkedTelegram' in data) || (
+          data.linkedTelegram is string && data.linkedTelegram.size() <= 200
         )) &&
         data.updatedAt is timestamp;
     }
@@ -596,7 +599,7 @@ service cloud.firestore {
         isOwner(userId) &&
         isValidUserPref(incoming()) &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['myHomeKey', 'favorites', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['myHomeKey', 'favorites', 'linkedTelegram', 'updatedAt']);
 
       allow delete: if isValidId(userId) && isOwner(userId);
     }

@@ -2,13 +2,16 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
+  CheckCircle2,
   Cloud,
+  Copy,
   Database,
   Download,
   ExternalLink,
   FileUp,
   History,
   Home,
+  Link2,
   LogIn,
   LogOut,
   MapPin,
@@ -22,6 +25,7 @@ import {
   Star,
   Sun,
   Trash2,
+  Unlink,
   Upload,
   UserPlus,
   Users,
@@ -139,6 +143,25 @@ interface SidebarPanelProps {
   onRefreshDpem?: () => void;
   isTelegramMiniApp?: boolean;
   onOpenExternalBrowser?: () => void;
+  linkedTelegram?: {
+    telegramId: number;
+    telegramUsername?: string | null;
+    telegramFirstName?: string | null;
+  } | null;
+  linkedGoogleFromTg?: {
+    email: string;
+    name?: string | null;
+  } | null;
+  linkCodeInfo?: {
+    code: string;
+    deepLinkUrl: string;
+    expiresInSec: number;
+  } | null;
+  linkBusy?: boolean;
+  onStartLinkTelegram?: () => void;
+  onDirectLinkTelegram?: () => void;
+  onUnlinkTelegram?: () => void;
+  onCheckLinkStatus?: () => void;
 }
 
 function computeLiveCountdown(
@@ -262,6 +285,14 @@ export const SidebarPanel: React.FC<SidebarPanelProps> = ({
   onRefreshDpem,
   isTelegramMiniApp = false,
   onOpenExternalBrowser,
+  linkedTelegram = null,
+  linkedGoogleFromTg = null,
+  linkCodeInfo = null,
+  linkBusy = false,
+  onStartLinkTelegram,
+  onDirectLinkTelegram,
+  onUnlinkTelegram,
+  onCheckLinkStatus,
 }) => {
   const [targetQueue, setTargetQueue] = useState<SubqueueId>('6-1');
   const [targetFeeder, setTargetFeeder] = useState<string>('');
@@ -1408,6 +1439,136 @@ export const SidebarPanel: React.FC<SidebarPanelProps> = ({
                       </span>
                     </div>
                   )}
+
+                  {/* Google <-> Telegram Account Linking for Unified Favorites Sync */}
+                  <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                        <Link2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                        <span>Звʼязка Google ↔ Telegram</span>
+                      </span>
+                      {(linkedTelegram || linkedGoogleFromTg) && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Синхронізовано</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {authUser ? (
+                      linkedTelegram ? (
+                        <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 truncate">
+                                {linkedTelegram.telegramFirstName || 'Telegram'}{' '}
+                                {linkedTelegram.telegramUsername
+                                  ? `(@${linkedTelegram.telegramUsername})`
+                                  : ''}
+                              </div>
+                              <div className="text-[10px] font-mono text-emerald-700/80 dark:text-emerald-300/80">
+                                ID: {linkedTelegram.telegramId} · Обрані спільні з ботом і Mini App
+                              </div>
+                            </div>
+                            {onUnlinkTelegram && (
+                              <button
+                                type="button"
+                                disabled={linkBusy}
+                                onClick={onUnlinkTelegram}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:text-red-500 text-[10px] font-medium shrink-0"
+                                title="Розірвати звʼязку з Telegram"
+                              >
+                                <Unlink className="w-3 h-3" />
+                                <span>Відвʼязати</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                            Звʼяжіть ваш Google-акаунт із Telegram ID, щоб «Обрані» на сайті, в Mini App та у боті співпадали автоматично.
+                          </p>
+                          {telegramUser?.verified && onDirectLinkTelegram && (
+                            <button
+                              type="button"
+                              disabled={linkBusy}
+                              onClick={onDirectLinkTelegram}
+                              className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>Звʼязати з Telegram ({telegramUser.firstName}) миттєво</span>
+                            </button>
+                          )}
+
+                          {linkCodeInfo ? (
+                            <div className="p-2.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-300/80 dark:border-sky-800 space-y-2">
+                              <a
+                                href={linkCodeInfo.deepLinkUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Відкрити бота та підтвердити звʼязку</span>
+                              </a>
+                              <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600 dark:text-slate-300">
+                                <span>
+                                  Або надішліть боту:{' '}
+                                  <code className="font-mono font-bold px-1 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700">
+                                    /link {linkCodeInfo.code}
+                                  </code>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(`/link ${linkCodeInfo.code}`);
+                                  }}
+                                  className="p-1 rounded hover:bg-sky-100 dark:hover:bg-sky-900 text-sky-700 dark:text-sky-300 shrink-0"
+                                  title="Скопіювати команду"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                </button>
+                              </div>
+                              {onCheckLinkStatus && (
+                                <button
+                                  type="button"
+                                  disabled={linkBusy}
+                                  onClick={onCheckLinkStatus}
+                                  className="w-full py-1 px-2 rounded border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 hover:bg-sky-50 dark:hover:bg-slate-800 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                                >
+                                  Перевірити статус привʼязки
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            onStartLinkTelegram && (
+                              <button
+                                type="button"
+                                disabled={linkBusy}
+                                onClick={onStartLinkTelegram}
+                                className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                              >
+                                <Link2 className="w-3.5 h-3.5" />
+                                <span>{linkBusy ? 'Генерація коду…' : 'Звʼязати з Telegram-ботом'}</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                      )
+                    ) : linkedGoogleFromTg ? (
+                      <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-800 dark:text-emerald-200 space-y-0.5">
+                        <div className="font-semibold truncate">Google: {linkedGoogleFromTg.email}</div>
+                        <div className="text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
+                          Обрані автоматично синхронізуються з вашим Google-акаунтом на сайті.
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        Щоб «Обрані» в боті та на сайті співпадали, увійдіть через Google на сайті (у браузері) та натисніть «Звʼязати з Telegram-ботом».
+                      </p>
+                    )}
+                  </div>
 
                   <a
                     href={`https://t.me/${telegramBotUsername || 'Map_light_asgard_bot'}`}

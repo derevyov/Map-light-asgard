@@ -4,8 +4,10 @@ import {
   Clock,
   Home,
   Layers,
+  Link2,
   MapPin,
   Pencil,
+  Send,
   Sparkles,
   Star,
   Trash2,
@@ -60,6 +62,8 @@ interface FavoritesWatchPageProps {
   shiftModel?: ScheduleShiftModel | null;
   customShiftSlots?: number | null;
   onChangeCustomShiftSlots?: (slots: number | null) => void;
+  telegramSyncLabel?: string | null;
+  onOpenTelegramLink?: () => void;
 }
 
 interface WatchedItem {
@@ -206,6 +210,8 @@ export const FavoritesWatchPage: React.FC<FavoritesWatchPageProps> = ({
   shiftModel = null,
   customShiftSlots = null,
   onChangeCustomShiftSlots,
+  telegramSyncLabel = null,
+  onOpenTelegramLink,
 }) => {
   const [now, setNow] = useState<Date>(() => new Date());
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -414,6 +420,28 @@ export const FavoritesWatchPage: React.FC<FavoritesWatchPageProps> = ({
               <Layers className="w-3.5 h-3.5" />
               <span>{mergedLightDark ? 'Обʼєднано: Світло / Без' : 'Детально (з перемик.)'}</span>
             </button>
+
+            {telegramSyncLabel ? (
+              <button
+                type="button"
+                onClick={onOpenTelegramLink}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-400/70 dark:border-emerald-700/70 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors"
+                title="Обрані синхронізуються між сайтом та Telegram-ботом"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{telegramSyncLabel}</span>
+              </button>
+            ) : onOpenTelegramLink ? (
+              <button
+                type="button"
+                onClick={onOpenTelegramLink}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors"
+                title="Звʼязати Google-акаунт із Telegram-ботом для синхронізації обраних"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Звʼязати з Telegram</span>
+              </button>
+            ) : null}
           </div>
         </div>
 

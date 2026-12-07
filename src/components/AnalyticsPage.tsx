@@ -85,8 +85,8 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
   );
 
   const maxQueueHours = useMemo(
-    () => Math.max(1, ...analytics.unluckyQueues.map((q) => q.totalOffHours)),
-    [analytics.unluckyQueues]
+    () => Math.max(1, ...analytics.pairedUnluckyQueues.map((q) => q.totalOffHours)),
+    [analytics.pairedUnluckyQueues]
   );
 
   const dailyMaxHours = useMemo(() => {
@@ -116,9 +116,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
   const topStreet = analytics.streetHotspots[0] || null;
   const spreadHours =
     analytics.mostUnlucky && analytics.mostStable
-      ? Number(
-          (analytics.mostUnlucky.totalOffHours - analytics.mostStable.totalOffHours).toFixed(1)
-        )
+      ? Math.round(analytics.mostUnlucky.totalOffHours - analytics.mostStable.totalOffHours)
       : 0;
 
   return (
@@ -143,14 +141,27 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
               Невезучі черги та гарячі точки
             </h1>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-              Період: {activeWindow === '7d' ? 'останні 7 днів (тиждень)' : 'останні 30 днів (місяць)'}
+              Період: {analytics.periodLabel}
               <span className="mx-1.5" aria-hidden="true">·</span>
-              Зібрано реальних днів: <span className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200">{analytics.trackedDaysCount}</span> із {analytics.windowDays}
+              Зібрано реальних днів:{' '}
+              <span className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200">
+                {analytics.trackedDaysCount}
+              </span>{' '}
+              із {analytics.windowDays}
+              {analytics.totalArchiveDays > 0 && (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  база ДПЕМ:{' '}
+                  <span className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200">
+                    {analytics.totalArchiveDays} дн.
+                  </span>
+                </>
+              )}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Period Segmented Switcher */}
+            {/* Period Segmented Switcher + Full Calendar Months from DPEM Primary Source */}
             <div
               className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/80 dark:bg-[#111827] border border-slate-300 dark:border-slate-800 text-xs"
               role="tablist"
@@ -167,7 +178,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                За тиждень
+                7 днів
               </button>
               <button
                 type="button"
@@ -180,21 +191,40 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                За місяць
+                30 днів
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={onToggleIncludeSwitches}
-              className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-                includeSwitches
-                  ? 'bg-sky-600 border-sky-500 text-white'
-                  : 'bg-white dark:bg-[#111827] border-slate-300 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
+            {analytics.availableMonths.length > 0 && (
+              <select
+                value={/^\d{4}-\d{2}$/.test(activeWindow) ? activeWindow : ''}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  onChangeWindow(v || '30d');
+                }}
+                aria-label="Обрати календарний місяць з архіву ДПЕМ"
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium focus:outline-none focus:border-sky-500 transition-colors ${
+                  /^\d{4}-\d{2}$/.test(activeWindow)
+                    ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-400 dark:border-sky-700 text-sky-900 dark:text-sky-200'
+                    : 'bg-white dark:bg-[#111827] border-slate-300 dark:border-slate-800 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                <option value="">Місяць з ДПЕМ…</option>
+                {analytics.availableMonths.map((m) => (
+                  <option key={m.monthKey} value={m.monthKey}>
+                    {m.label} ({m.daysCount} дн.)
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <span
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300/70 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 text-xs font-medium text-red-700 dark:text-red-300 whitespace-nowrap"
+              title="У підрахунку невезучих черг та гарячих точок враховуються лише червоні слоти (код 2 — точне відключення), без жовтих та перемикань"
             >
-              {includeSwitches ? 'З перемиканнями' : 'Лише точні відключення'}
-            </button>
+              <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" />
+              <span>Лише червоні (точні)</span>
+            </span>
 
             <button
               type="button"
@@ -225,8 +255,8 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
               Найневезучіша черга
             </div>
             <div className="mt-1.5 flex items-baseline gap-2">
-              <span className="font-mono text-2xl font-bold tabular-nums text-red-600 dark:text-red-400">
-                {analytics.mostUnlucky ? formatSubqueue(analytics.mostUnlucky.queue) : '—'}
+              <span className="font-mono text-xl sm:text-2xl font-bold tabular-nums text-red-600 dark:text-red-400">
+                {analytics.mostUnlucky ? `Черга ${analytics.mostUnlucky.group}` : '—'}
               </span>
               {analytics.mostUnlucky && (
                 <span className="font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
@@ -236,7 +266,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
             </div>
             <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               {analytics.mostUnlucky
-                ? `~${analytics.mostUnlucky.avgHoursPerDay} год/добу`
+                ? `${analytics.mostUnlucky.pairLabel} · ~${analytics.mostUnlucky.avgHoursPerDay} год/добу`
                 : 'Очікування графіка'}
             </div>
           </div>
@@ -246,8 +276,8 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
               Найстабільніша черга
             </div>
             <div className="mt-1.5 flex items-baseline gap-2">
-              <span className="font-mono text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-                {analytics.mostStable ? formatSubqueue(analytics.mostStable.queue) : '—'}
+              <span className="font-mono text-xl sm:text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {analytics.mostStable ? `Черга ${analytics.mostStable.group}` : '—'}
               </span>
               {analytics.mostStable && (
                 <span className="font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
@@ -257,7 +287,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
             </div>
             <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               {analytics.mostStable
-                ? `~${analytics.mostStable.avgHoursPerDay} год/добу`
+                ? `${analytics.mostStable.pairLabel} · ~${analytics.mostStable.avgHoursPerDay} год/добу`
                 : 'Очікування графіка'}
             </div>
           </div>
@@ -300,10 +330,10 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
               <div>
                 <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
                   <TrendingUp className="w-4 h-4 text-red-600 dark:text-red-400" />
-                  <span>Графік невезучих черг (1.1 – 6.2)</span>
+                  <span>Графік невезучих черг (Черги 1–6)</span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Натисніть на чергу, щоб переглянути її щоденну динаміку праворуч
+                  Підчерги I та II обʼєднані попарно з округленням до цілих годин · натисніть для щоденної динаміки
                 </p>
               </div>
               {selectedQueue && (
@@ -312,20 +342,20 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                   onClick={() => setSelectedQueue(null)}
                   className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap"
                 >
-                  Скинути вибір ({formatSubqueue(selectedQueue)})
+                  Скинути вибір (Черга {selectedQueue.split('-')[0]})
                 </button>
               )}
             </div>
 
             <div className="mt-3 divide-y divide-slate-100 dark:divide-slate-800/70">
-              {analytics.unluckyQueues.map((row) => {
+              {analytics.pairedUnluckyQueues.map((row) => {
                 const pct =
-                  maxQueueHours > 0 ? Math.max(3, (row.totalOffHours / maxQueueHours) * 100) : 0;
-                const isSelected = selectedQueue === row.queue;
+                  maxQueueHours > 0 ? Math.max(4, (row.totalOffHours / maxQueueHours) * 100) : 0;
+                const isSelected = Boolean(selectedQueue && row.subqueues.includes(selectedQueue));
                 const barColor =
-                  row.rank <= 3
+                  row.rank <= 2
                     ? 'bg-red-600 dark:bg-red-500'
-                    : row.rank <= 8
+                    : row.rank <= 4
                     ? 'bg-amber-500 dark:bg-amber-500'
                     : 'bg-emerald-600 dark:bg-emerald-500';
                 const deltaText =
@@ -335,10 +365,10 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
 
                 return (
                   <button
-                    key={row.queue}
+                    key={row.group}
                     type="button"
-                    onClick={() => setSelectedQueue(isSelected ? null : row.queue)}
-                    className={`w-full py-2 px-2 -mx-2 rounded-md text-left transition-colors flex items-center gap-3 ${
+                    onClick={() => setSelectedQueue(isSelected ? null : row.subqueues[0])}
+                    className={`w-full py-2.5 px-2 -mx-2 rounded-md text-left transition-colors flex items-center gap-3 ${
                       isSelected
                         ? 'bg-sky-50 dark:bg-sky-950/40'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
@@ -347,11 +377,16 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                     <span className="w-5 text-right font-mono text-xs text-slate-400 tabular-nums shrink-0">
                       {row.rank}.
                     </span>
-                    <span className="w-11 font-mono text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
-                      {formatSubqueue(row.queue)}
-                    </span>
+                    <div className="w-24 sm:w-28 shrink-0">
+                      <div className="font-mono text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                        Черга {row.group}
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {row.pairLabel}
+                      </div>
+                    </div>
                     <div className="flex-1 min-w-0">
-                      <div className="h-3 rounded-xs bg-slate-100 dark:bg-slate-800/90 overflow-hidden">
+                      <div className="h-3.5 rounded-xs bg-slate-100 dark:bg-slate-800/90 overflow-hidden">
                         <div
                           className={`h-full ${barColor} transition-all`}
                           style={{ width: `${row.totalOffHours > 0 ? pct : 0}%` }}
@@ -386,10 +421,8 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
             <div className="space-y-1">
               <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white">
                 {selectedQueue
-                  ? `Динаміка черги ${formatSubqueue(selectedQueue)} (${
-                      activeWindow === '7d' ? '7 днів' : '30 днів'
-                    })`
-                  : `Середні відключення по днях (${activeWindow === '7d' ? '7 днів' : '30 днів'})`}
+                  ? `Динаміка черги ${selectedQueue.split('-')[0]} (${selectedQueue.split('-')[0]}.1 / ${selectedQueue.split('-')[0]}.2 · ${analytics.periodLabel})`
+                  : `Середні відключення по днях (${analytics.periodLabel})`}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 min-h-[18px]">
                 {hoveredDay ? (
@@ -599,8 +632,8 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                   </div>
                   {SUBQUEUES.map((q) => {
                     const slots = projectedDay.queues[q] || [];
-                    const segments = buildMergedIntervals(slots, includeSwitches);
-                    const totals = computeScheduleTotals(slots, includeSwitches);
+                    const segments = buildMergedIntervals(slots, false);
+                    const totals = computeScheduleTotals(slots, false);
                     const offHours = Number((totals.offMin / 60).toFixed(1));
                     const isSel = selectedQueue === q;
 
@@ -621,20 +654,23 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
                         <div className="flex-1 h-5 rounded overflow-hidden flex border border-slate-200/80 dark:border-slate-800">
                           {segments.map((seg, idx) => {
                             const widthPct = ((seg.endSlot - seg.startSlot) / 48) * 100;
-                            const isOff = seg.state === 'off' || seg.state === 'switch_off';
-                            const isSw = seg.state === 'switch_on' || seg.state === 'possible';
+                            const isOff = seg.state === 'off';
+                            const isSw =
+                              seg.state === 'switch_off' ||
+                              seg.state === 'switch_on' ||
+                              seg.state === 'possible';
                             return (
                               <div
                                 key={`${seg.startSlot}-${idx}`}
                                 style={{ width: `${widthPct}%` }}
                                 title={`${formatSubqueue(q)}: ${seg.startTime}–${seg.endTime} (${
-                                  isOff ? 'Без світла' : isSw ? 'Можливе / перемик.' : 'Світло'
+                                  isOff ? 'Без світла (червоний)' : isSw ? 'Можливе / перемик. (не врах.)' : 'Світло'
                                 })`}
                                 className={`h-full flex items-center justify-center text-[9px] font-mono font-semibold overflow-hidden ${
                                   isOff
                                     ? 'bg-red-600/85 text-white'
                                     : isSw
-                                    ? 'bg-amber-500/80 text-slate-950'
+                                    ? 'bg-amber-400/80 text-slate-950'
                                     : 'bg-emerald-500/80 text-slate-950'
                                 }`}
                               >

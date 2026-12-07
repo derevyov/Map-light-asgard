@@ -89,6 +89,20 @@ interface TelegramBotOptions {
     userId: number,
     queue: SubqueueId
   ) => { added: boolean; items: TelegramFavoriteItem[] };
+  completeAccountLink?: (
+    code: string,
+    tgUser: { id: number; username?: string; firstName?: string }
+  ) => {
+    ok: boolean;
+    googleEmail?: string;
+    googleName?: string;
+    favCount?: number;
+    error?: string;
+  };
+  getLinkedAccountInfo?: (
+    tgUserId: number
+  ) => { googleEmail: string; googleName?: string } | null;
+  unlinkTelegramAccount?: (tgUserId: number) => boolean;
 }
 
 const KYIV_TIMEZONE = 'Europe/Kyiv';
@@ -415,6 +429,9 @@ export function initTelegramBot({
   getDpemPayload,
   getUserFavorites,
   toggleUserFavoriteQueue,
+  completeAccountLink,
+  getLinkedAccountInfo,
+  unlinkTelegramAccount,
 }: TelegramBotOptions): TelegramBotStatus {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const webAppUrl = resolveWebAppUrl();
@@ -1066,13 +1083,74 @@ export function initTelegramBot({
     const adminIds = resolveFeedbackAdminIds();
     const isAdminSender = adminIds.includes(senderId);
 
-    // Helper command to check one's own Telegram numeric ID (for TELEGRAM_ADMIN_IDS)
+    // Helper command to check one's own Telegram numeric ID and Google link status
     if (/^\/(?:myid|id)(?:@\w+)?(?:\s|$)/i.test(rawText)) {
+      const linked = getLinkedAccountInfo?.(senderId) || null;
       await sendReply(
         chatId,
-        `🆔 Ваш Telegram ID: <code>${senderId}</code>${
-          isAdminSender ? '\n✅ Ви вказані як отримувач зворотного звʼязку.' : ''
-        }`
+        [
+          `🆔 Ваш Telegram ID: <code>${senderId}</code>`,
+          linked
+            ? `🔗 Звʼязано з Google: <b>${escapeTelegramHtml(linked.googleEmail)}</b>`
+            : '🔗 Google-акаунт ще не привʼязано (відкрийте сайт → Меню → Звʼязати з Telegram).',
+          isAdminSender ? '✅ Ви вказані як отримувач зворотного звʼязку.' : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      );
+      return;
+    }
+
+    // Explicit `/link <CODE>` or deep-link `/start link_<CODE>` to connect Website Google account <-> Telegram ID
+    const linkCmdMatch =
+      /^\/start(?:@\w+)?\s+link[_-]?([A-Za-z0-9]{6,16})$/i.exec(rawText) ||
+      /^\/link(?:@\w+)?\s+([A-Za-z0-9_-]{6,24})$/i.exec(rawText);
+    if (linkCmdMatch) {
+      awaitingFeedbackUntil.delete(chatId);
+      if (!completeAccountLink) {
+        await sendReply(chatId, '⚠️ Функція привʼязки акаунтів тимчасово недоступна.');
+        return;
+      }
+      const outcome = completeAccountLink(linkCmdMatch[1], {
+        id: senderId,
+        username: msg.from?.username,
+        firstName: msg.from?.first_name,
+      });
+      if (!outcome.ok) {
+        await sendReply(
+          chatId,
+          `⚠️ ${escapeTelegramHtml(outcome.error || 'Не вдалося привʼязати акаунт.')}`
+        );
+        return;
+      }
+      const emailStr = outcome.googleEmail ? escapeTelegramHtml(outcome.googleEmail) : 'Google';
+      await sendReply(
+        chatId,
+        [
+          `✅ <b>Акаунти успішно звʼязано!</b>`,
+          '',
+          `👤 Google: <b>${emailStr}</b>`,
+          `🆔 Telegram ID: <code>${senderId}</code>`,
+          '',
+          '⭐ Тепер усі ваші <b>Обрані адреси</b> та «Мій дім» з сайту автоматично синхронізуються з цим ботом та Mini App.',
+          '<i>Якщо на сайті вже додані адреси — вони зʼявляться тут за кілька секунд (або оновіть сторінку сайту).</i>',
+        ].join('\n'),
+        buildMiniAppKeyboard(webAppUrl, {
+          includeFavoritesButtons: true,
+          includeStatusButton: true,
+        })
+      );
+      return;
+    }
+
+    if (/^\/unlink(?:@\w+)?(?:\s|$)/i.test(rawText)) {
+      awaitingFeedbackUntil.delete(chatId);
+      const removed = unlinkTelegramAccount?.(senderId) || false;
+      await sendReply(
+        chatId,
+        removed
+          ? '🔓 Звʼязку між вашим Telegram та Google-акаунтом розірвано.'
+          : 'ℹ️ Ваш Telegram зараз не привʼязаний до жодного Google-акаунта.'
       );
       return;
     }

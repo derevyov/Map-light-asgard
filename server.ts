@@ -15,6 +15,7 @@ import type {
   ArchivedStreetIncident,
   DpemApiPayload,
   DualQueueType,
+  FavoriteAddress,
   OutageAnalyticsPayload,
   SubqueueId,
   TelegramFavoriteItem,
@@ -38,7 +39,7 @@ try {
 const AUDIT_STORE_PATH = path.join(SERVER_DATA_DIR, 'dpem_audit_visits_v1.json');
 const ANALYTICS_STORE_PATH = path.join(SERVER_DATA_DIR, 'dpem_analytics_30d_v1.json');
 const AUDIT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
-const ANALYTICS_MAX_DAYS = 35;
+const ANALYTICS_MAX_DAYS = 400;
 const ANALYTICS_MAX_INCIDENTS = 400;
 const AUDIT_DEDUP_MS = 10 * 60 * 1000; // 10 min dedup per visitor/auth state
 const AUDIT_MAX_EVENTS = 5000;
@@ -366,50 +367,69 @@ async function getFirebasePublicCerts(): Promise<Record<string, string>> {
   return certs;
 }
 
-async function verifyFirebaseSuperAdminToken(idToken: string): Promise<boolean> {
-  if (!idToken || idToken.length > 8192) return false;
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  name?: string;
+}
+
+async function verifyFirebaseUserToken(idToken: string): Promise<VerifiedFirebaseUser | null> {
+  if (!idToken || idToken.length > 8192) return null;
   const parts = idToken.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
   try {
     const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
       alg?: string;
       kid?: string;
     };
-    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
     const certs = await getFirebasePublicCerts();
     const cert = certs[header.kid];
-    if (!cert) return false;
+    if (!cert) return null;
 
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(`${parts[0]}.${parts[1]}`);
     verifier.end();
     const sigBuf = Buffer.from(parts[2], 'base64url');
-    if (!verifier.verify(cert, sigBuf)) return false;
+    if (!verifier.verify(cert, sigBuf)) return null;
 
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
       aud?: string;
       iss?: string;
       exp?: number;
+      sub?: string;
+      user_id?: string;
       email?: string;
       email_verified?: boolean;
+      name?: string;
     };
     const nowSec = Math.floor(Date.now() / 1000);
+    const uid = typeof payload.sub === 'string' ? payload.sub : typeof payload.user_id === 'string' ? payload.user_id : '';
     if (
       payload.aud !== FIREBASE_PROJECT_ID ||
       payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
       typeof payload.exp !== 'number' ||
-      payload.exp < nowSec
+      payload.exp < nowSec ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(uid) ||
+      payload.email_verified !== true ||
+      typeof payload.email !== 'string' ||
+      payload.email.length < 3
     ) {
-      return false;
+      return null;
     }
-    return (
-      payload.email_verified === true &&
-      typeof payload.email === 'string' &&
-      payload.email.toLowerCase() === SUPER_ADMIN_EMAIL
-    );
+    return {
+      uid,
+      email: payload.email.trim().toLowerCase().slice(0, 120),
+      name: typeof payload.name === 'string' ? payload.name.trim().slice(0, 80) : undefined,
+    };
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function verifyFirebaseSuperAdminToken(idToken: string): Promise<boolean> {
+  const user = await verifyFirebaseUserToken(idToken);
+  return Boolean(user && user.email === SUPER_ADMIN_EMAIL);
 }
 
 function sanitizeAuthLabel(raw: unknown): string | undefined {
@@ -1055,6 +1075,343 @@ async function startServer() {
     return { added: true, items: setTelegramUserFavorites(userId, next) };
   }
 
+  // ============================================================================
+  // Google <-> Telegram Account Linking & Full Favorites Bidirectional Sync
+  // ============================================================================
+  interface AccountLinkRecord {
+    googleUid: string;
+    googleEmail: string;
+    googleName?: string;
+    telegramId: number;
+    telegramUsername?: string;
+    telegramFirstName?: string;
+    linkedAt: string;
+    linkProof: string;
+  }
+
+  interface StoredFullFavoritesRecord {
+    myHomeKey: string | null;
+    fullFavorites: FavoriteAddress[];
+    updatedAt: string;
+  }
+
+  const ACCOUNT_LINKS_STORE_PATH = path.join(SERVER_DATA_DIR, 'dpem_account_links_v1.json');
+  const TG_FULL_FAVORITES_STORE_PATH = path.join(SERVER_DATA_DIR, 'dpem_tg_full_favorites_v1.json');
+  const LINK_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+  const LINK_MAX_RECORDS = 3000;
+
+  function computeAccountLinkProof(googleUid: string, telegramId: number): string {
+    return crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(`tg-link-v1:${googleUid}:${telegramId}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  function verifyAccountLinkProof(googleUid: string, telegramId: number, proof: string): boolean {
+    if (typeof proof !== 'string' || !/^[a-f0-9]{32}$/i.test(proof)) return false;
+    const expected = computeAccountLinkProof(googleUid, telegramId);
+    const a = Buffer.from(proof.toLowerCase(), 'utf8');
+    const b = Buffer.from(expected.toLowerCase(), 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function sanitizeFullFavoritesList(raw: unknown): FavoriteAddress[] {
+    if (!Array.isArray(raw)) return [];
+    const out: FavoriteAddress[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const e = item as Record<string, unknown>;
+      const key = typeof e.key === 'string' ? e.key.trim().slice(0, 160) : '';
+      if (!key || seen.has(key)) continue;
+      const street = typeof e.street === 'string' ? e.street.replace(/[\r\n<>]+/g, ' ').trim().slice(0, 100) : '';
+      const label = typeof e.label === 'string' ? e.label.replace(/[\r\n<>]+/g, ' ').trim().slice(0, 100) : undefined;
+      if (!street && !label) continue;
+      const house = typeof e.house === 'string' ? e.house.replace(/[\r\n<>]+/g, ' ').trim().slice(0, 32) : '';
+      const note = typeof e.note === 'string' ? e.note.replace(/[\r\n<>]+/g, ' ').trim().slice(0, 120) : '';
+      const buildingId = typeof e.buildingId === 'string' ? e.buildingId.trim().slice(0, 120) : key;
+      const queue =
+        typeof e.queue === 'string' && SUBQUEUES.includes(e.queue as SubqueueId)
+          ? (e.queue as SubqueueId)
+          : undefined;
+      const feeder = typeof e.feeder === 'string' ? e.feeder.trim().slice(0, 80) : undefined;
+      const lat = typeof e.lat === 'number' && Number.isFinite(e.lat) ? e.lat : 0;
+      const lng = typeof e.lng === 'number' && Number.isFinite(e.lng) ? e.lng : 0;
+      const savedAt =
+        typeof e.savedAt === 'string' && e.savedAt.length >= 10
+          ? e.savedAt.slice(0, 40)
+          : new Date().toISOString();
+      seen.add(key);
+      out.push({
+        id: typeof e.id === 'string' && e.id.trim() ? e.id.trim().slice(0, 80) : `fav_sync_${out.length}`,
+        key,
+        buildingId,
+        street: street || label || '',
+        house,
+        ...(label ? { label } : {}),
+        note,
+        ...(queue ? { queue } : {}),
+        ...(feeder ? { feeder } : {}),
+        lat,
+        lng,
+        savedAt,
+      });
+      if (out.length >= 30) break;
+    }
+    return out;
+  }
+
+  const linkByGoogleUid = new Map<string, AccountLinkRecord>();
+  const linkByTelegramId = new Map<number, AccountLinkRecord>();
+  const tgUserFullFavorites = new Map<string, StoredFullFavoritesRecord>();
+  const pendingLinkCodes = new Map<
+    string,
+    { code: string; googleUid: string; googleEmail: string; googleName?: string; expiresAt: number }
+  >();
+
+  // Load persisted account links
+  try {
+    if (fs.existsSync(ACCOUNT_LINKS_STORE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(ACCOUNT_LINKS_STORE_PATH, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const rec of parsed) {
+          if (
+            rec &&
+            typeof rec === 'object' &&
+            typeof (rec as AccountLinkRecord).googleUid === 'string' &&
+            typeof (rec as AccountLinkRecord).telegramId === 'number' &&
+            Number.isSafeInteger((rec as AccountLinkRecord).telegramId)
+          ) {
+            const r = rec as AccountLinkRecord;
+            const normalized: AccountLinkRecord = {
+              googleUid: r.googleUid,
+              googleEmail: typeof r.googleEmail === 'string' ? r.googleEmail : '',
+              googleName: typeof r.googleName === 'string' ? r.googleName : undefined,
+              telegramId: r.telegramId,
+              telegramUsername: typeof r.telegramUsername === 'string' ? r.telegramUsername : undefined,
+              telegramFirstName: typeof r.telegramFirstName === 'string' ? r.telegramFirstName : undefined,
+              linkedAt: typeof r.linkedAt === 'string' ? r.linkedAt : new Date().toISOString(),
+              linkProof: computeAccountLinkProof(r.googleUid, r.telegramId),
+            };
+            linkByGoogleUid.set(normalized.googleUid, normalized);
+            linkByTelegramId.set(normalized.telegramId, normalized);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted link cache
+  }
+
+  // Load persisted full favorites
+  try {
+    if (fs.existsSync(TG_FULL_FAVORITES_STORE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(TG_FULL_FAVORITES_STORE_PATH, 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [uid, val] of Object.entries(parsed)) {
+          if (!/^\d{4,20}$/.test(uid) || !val || typeof val !== 'object') continue;
+          const v = val as Record<string, unknown>;
+          const fullFavorites = sanitizeFullFavoritesList(v.fullFavorites);
+          const myHomeKey =
+            typeof v.myHomeKey === 'string' && v.myHomeKey.trim()
+              ? v.myHomeKey.trim().slice(0, 160)
+              : null;
+          const updatedAt =
+            typeof v.updatedAt === 'string' ? v.updatedAt.slice(0, 40) : new Date().toISOString();
+          if (fullFavorites.length > 0 || myHomeKey) {
+            tgUserFullFavorites.set(uid, { myHomeKey, fullFavorites, updatedAt });
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted full favorites cache
+  }
+
+  let accountLinksFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleAccountLinksFlush() {
+    if (accountLinksFlushTimer) return;
+    accountLinksFlushTimer = setTimeout(() => {
+      accountLinksFlushTimer = null;
+      try {
+        fs.writeFileSync(
+          ACCOUNT_LINKS_STORE_PATH,
+          JSON.stringify(Array.from(linkByGoogleUid.values())),
+          'utf8'
+        );
+      } catch {
+        // ignore ephemeral write failure
+      }
+    }, 1000);
+  }
+
+  let tgFullFavsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleTgFullFavoritesFlush() {
+    if (tgFullFavsFlushTimer) return;
+    tgFullFavsFlushTimer = setTimeout(() => {
+      tgFullFavsFlushTimer = null;
+      try {
+        const obj: Record<string, StoredFullFavoritesRecord> = {};
+        for (const [uid, rec] of tgUserFullFavorites.entries()) {
+          obj[uid] = rec;
+        }
+        fs.writeFileSync(TG_FULL_FAVORITES_STORE_PATH, JSON.stringify(obj), 'utf8');
+      } catch {
+        // ignore ephemeral write failure
+      }
+    }, 1200);
+  }
+
+  function saveAccountLink(params: {
+    googleUid: string;
+    googleEmail: string;
+    googleName?: string;
+    telegramId: number;
+    telegramUsername?: string;
+    telegramFirstName?: string;
+  }): AccountLinkRecord {
+    // Clean any old mapping for either side
+    const prevByGoogle = linkByGoogleUid.get(params.googleUid);
+    if (prevByGoogle && prevByGoogle.telegramId !== params.telegramId) {
+      linkByTelegramId.delete(prevByGoogle.telegramId);
+    }
+    const prevByTg = linkByTelegramId.get(params.telegramId);
+    if (prevByTg && prevByTg.googleUid !== params.googleUid) {
+      linkByGoogleUid.delete(prevByTg.googleUid);
+    }
+    if (linkByGoogleUid.size >= LINK_MAX_RECORDS) {
+      const oldest = linkByGoogleUid.values().next().value;
+      if (oldest) {
+        linkByGoogleUid.delete(oldest.googleUid);
+        linkByTelegramId.delete(oldest.telegramId);
+      }
+    }
+    const record: AccountLinkRecord = {
+      googleUid: params.googleUid,
+      googleEmail: params.googleEmail.slice(0, 120),
+      googleName: params.googleName?.slice(0, 80),
+      telegramId: params.telegramId,
+      telegramUsername: params.telegramUsername?.replace(/^@/, '').slice(0, 64),
+      telegramFirstName: params.telegramFirstName?.slice(0, 80),
+      linkedAt: new Date().toISOString(),
+      linkProof: computeAccountLinkProof(params.googleUid, params.telegramId),
+    };
+    linkByGoogleUid.set(record.googleUid, record);
+    linkByTelegramId.set(record.telegramId, record);
+    scheduleAccountLinksFlush();
+    return record;
+  }
+
+  function removeAccountLinkByGoogleUid(googleUid: string): boolean {
+    const existing = linkByGoogleUid.get(googleUid);
+    if (!existing) return false;
+    linkByGoogleUid.delete(googleUid);
+    linkByTelegramId.delete(existing.telegramId);
+    scheduleAccountLinksFlush();
+    return true;
+  }
+
+  function removeAccountLinkByTelegramId(telegramId: number): boolean {
+    const existing = linkByTelegramId.get(telegramId);
+    if (!existing) return false;
+    linkByTelegramId.delete(telegramId);
+    linkByGoogleUid.delete(existing.googleUid);
+    scheduleAccountLinksFlush();
+    return true;
+  }
+
+  function generateLinkCodeForGoogleUser(user: VerifiedFirebaseUser): string {
+    const now = Date.now();
+    for (const [k, v] of pendingLinkCodes.entries()) {
+      if (v.expiresAt <= now || v.googleUid === user.uid) {
+        pendingLinkCodes.delete(k);
+      }
+    }
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = crypto.randomBytes(8);
+    let code = '';
+    for (let i = 0; i < 8; i++) {
+      code += alphabet[bytes[i] % alphabet.length];
+    }
+    pendingLinkCodes.set(code, {
+      code,
+      googleUid: user.uid,
+      googleEmail: user.email,
+      googleName: user.name,
+      expiresAt: now + LINK_CODE_TTL_MS,
+    });
+    return code;
+  }
+
+  function completeAccountLinkFromBot(
+    rawCode: string,
+    tgUser: { id: number; username?: string; firstName?: string }
+  ): { ok: boolean; googleEmail?: string; googleName?: string; favCount?: number; error?: string } {
+    const cleaned = rawCode.replace(/^link[_-]?/i, '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{6,16}$/.test(cleaned)) {
+      return { ok: false, error: 'Невірний формат коду привʼязки.' };
+    }
+    const entry = pendingLinkCodes.get(cleaned);
+    if (!entry) {
+      return {
+        ok: false,
+        error: 'Код привʼязки не знайдено або вже використано. Згенеруйте новий код на сайті.',
+      };
+    }
+    pendingLinkCodes.delete(cleaned);
+    if (entry.expiresAt < Date.now()) {
+      return {
+        ok: false,
+        error: 'Термін дії коду (10 хв) минув. Згенеруйте новий код на сайті.',
+      };
+    }
+    const record = saveAccountLink({
+      googleUid: entry.googleUid,
+      googleEmail: entry.googleEmail,
+      googleName: entry.googleName,
+      telegramId: tgUser.id,
+      telegramUsername: tgUser.username,
+      telegramFirstName: tgUser.firstName,
+    });
+    const favCount = getTelegramUserFavorites(tgUser.id).length;
+    return {
+      ok: true,
+      googleEmail: record.googleEmail,
+      googleName: record.googleName,
+      favCount,
+    };
+  }
+
+  function setTelegramUserFullFavorites(
+    telegramId: number,
+    myHomeKey: string | null,
+    fullFavorites: FavoriteAddress[]
+  ): StoredFullFavoritesRecord {
+    const cleanFavs = sanitizeFullFavoritesList(fullFavorites);
+    const cleanHome = myHomeKey && myHomeKey.trim() ? myHomeKey.trim().slice(0, 160) : null;
+    const rec: StoredFullFavoritesRecord = {
+      myHomeKey: cleanHome,
+      fullFavorites: cleanFavs,
+      updatedAt: new Date().toISOString(),
+    };
+    const key = String(telegramId);
+    if (!tgUserFullFavorites.has(key) && tgUserFullFavorites.size >= TG_FAVORITES_MAX_USERS) {
+      const oldest = tgUserFullFavorites.keys().next().value;
+      if (oldest) tgUserFullFavorites.delete(oldest);
+    }
+    tgUserFullFavorites.set(key, rec);
+    scheduleTgFullFavoritesFlush();
+    return rec;
+  }
+
+  function getTelegramUserFullFavorites(telegramId: number): StoredFullFavoritesRecord | null {
+    return tgUserFullFavorites.get(String(telegramId)) || null;
+  }
+
   app.get('/api/telegram/favorites', (req, res) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -1064,10 +1421,24 @@ async function startServer() {
       res.status(401).json({ error: 'Потрібна авторизація Telegram' });
       return;
     }
-    res.json({ favorites: getTelegramUserFavorites(session.id) });
+    const fullRec = getTelegramUserFullFavorites(session.id);
+    const linked = linkByTelegramId.get(session.id) || null;
+    res.json({
+      favorites: getTelegramUserFavorites(session.id),
+      fullFavorites: fullRec?.fullFavorites || [],
+      myHomeKey: fullRec?.myHomeKey || null,
+      updatedAt: fullRec?.updatedAt || null,
+      linkedGoogle: linked
+        ? {
+            email: linked.googleEmail,
+            name: linked.googleName || null,
+            linkedAt: linked.linkedAt,
+          }
+        : null,
+    });
   });
 
-  app.post('/api/telegram/favorites', express.json({ limit: '16kb' }), (req, res) => {
+  app.post('/api/telegram/favorites', express.json({ limit: '48kb' }), (req, res) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const session = token ? verifyTelegramSessionToken(token) : null;
@@ -1076,9 +1447,210 @@ async function startServer() {
       res.status(401).json({ error: 'Потрібна авторизація Telegram' });
       return;
     }
-    const body = req.body as { favorites?: unknown } | undefined;
+    const body = req.body as
+      | { favorites?: unknown; fullFavorites?: unknown; myHomeKey?: unknown }
+      | undefined;
     const saved = setTelegramUserFavorites(session.id, sanitizeTelegramFavoritesList(body?.favorites));
-    res.json({ ok: true, count: saved.length, favorites: saved });
+    let fullUpdatedAt: string | null = null;
+    if (Array.isArray(body?.fullFavorites) || body?.myHomeKey !== undefined) {
+      const cleanHome =
+        typeof body?.myHomeKey === 'string' && body.myHomeKey.trim()
+          ? body.myHomeKey.trim().slice(0, 160)
+          : null;
+      const fullRec = setTelegramUserFullFavorites(
+        session.id,
+        cleanHome,
+        sanitizeFullFavoritesList(body?.fullFavorites)
+      );
+      fullUpdatedAt = fullRec.updatedAt;
+    }
+    res.json({ ok: true, count: saved.length, favorites: saved, updatedAt: fullUpdatedAt });
+  });
+
+  // Google <-> Telegram Account Link Status & Sync Endpoints (authenticated by RS256 Firebase ID token)
+  app.get('/api/account/link-status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const fbUser = fbToken ? await verifyFirebaseUserToken(fbToken) : null;
+    if (!fbUser) {
+      res.status(401).json({ error: 'Потрібна авторизація Google' });
+      return;
+    }
+    const link = linkByGoogleUid.get(fbUser.uid) || null;
+    if (!link) {
+      res.json({ linked: false });
+      return;
+    }
+    const fullRec = getTelegramUserFullFavorites(link.telegramId);
+    res.json({
+      linked: true,
+      link: {
+        telegramId: link.telegramId,
+        telegramUsername: link.telegramUsername || null,
+        telegramFirstName: link.telegramFirstName || null,
+        linkedAt: link.linkedAt,
+        linkProof: link.linkProof,
+      },
+      botFavorites: getTelegramUserFavorites(link.telegramId),
+      fullFavorites: fullRec?.fullFavorites || [],
+      myHomeKey: fullRec?.myHomeKey || null,
+      updatedAt: fullRec?.updatedAt || null,
+    });
+  });
+
+  app.post('/api/account/link-telegram/start', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const fbUser = fbToken ? await verifyFirebaseUserToken(fbToken) : null;
+    if (!fbUser) {
+      res.status(401).json({ error: 'Потрібна авторизація Google' });
+      return;
+    }
+    const code = generateLinkCodeForGoogleUser(fbUser);
+    const diag = telegramBotStatus.getDiagnostics();
+    const botUsername = (
+      diag.resolvedBotUsername ||
+      process.env.TELEGRAM_BOT_USERNAME ||
+      'Map_light_asgard_bot'
+    )
+      .trim()
+      .replace(/^@/, '');
+    res.json({
+      code,
+      expiresInSec: Math.round(LINK_CODE_TTL_MS / 1000),
+      botUsername,
+      deepLinkUrl: `https://t.me/${botUsername}?start=link_${code}`,
+    });
+  });
+
+  app.post('/api/account/link-telegram/direct', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const tgToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const [fbUser, tgSession] = await Promise.all([
+      fbToken ? verifyFirebaseUserToken(fbToken) : Promise.resolve(null),
+      Promise.resolve(tgToken ? verifyTelegramSessionToken(tgToken) : null),
+    ]);
+    if (!fbUser || !tgSession) {
+      res.status(401).json({ error: 'Потрібні підтверджені сесії Google та Telegram' });
+      return;
+    }
+    const record = saveAccountLink({
+      googleUid: fbUser.uid,
+      googleEmail: fbUser.email,
+      googleName: fbUser.name,
+      telegramId: tgSession.id,
+      telegramUsername: tgSession.username,
+      telegramFirstName: tgSession.firstName,
+    });
+    res.json({
+      ok: true,
+      link: {
+        telegramId: record.telegramId,
+        telegramUsername: record.telegramUsername || null,
+        telegramFirstName: record.telegramFirstName || null,
+        linkedAt: record.linkedAt,
+        linkProof: record.linkProof,
+      },
+    });
+  });
+
+  app.post('/api/account/link-telegram/restore', express.json({ limit: '8kb' }), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const fbUser = fbToken ? await verifyFirebaseUserToken(fbToken) : null;
+    if (!fbUser) {
+      res.status(401).json({ error: 'Потрібна авторизація Google' });
+      return;
+    }
+    const body = req.body as
+      | {
+          telegramId?: unknown;
+          telegramUsername?: unknown;
+          telegramFirstName?: unknown;
+          linkProof?: unknown;
+        }
+      | undefined;
+    const tgId = Number(body?.telegramId);
+    const proof = typeof body?.linkProof === 'string' ? body.linkProof.trim() : '';
+    if (!Number.isSafeInteger(tgId) || tgId <= 0 || !verifyAccountLinkProof(fbUser.uid, tgId, proof)) {
+      res.status(403).json({ ok: false, error: 'Недійсний підпис звʼязки' });
+      return;
+    }
+    const record = saveAccountLink({
+      googleUid: fbUser.uid,
+      googleEmail: fbUser.email,
+      googleName: fbUser.name,
+      telegramId: tgId,
+      telegramUsername: typeof body?.telegramUsername === 'string' ? body.telegramUsername : undefined,
+      telegramFirstName: typeof body?.telegramFirstName === 'string' ? body.telegramFirstName : undefined,
+    });
+    res.json({
+      ok: true,
+      link: {
+        telegramId: record.telegramId,
+        telegramUsername: record.telegramUsername || null,
+        telegramFirstName: record.telegramFirstName || null,
+        linkedAt: record.linkedAt,
+        linkProof: record.linkProof,
+      },
+    });
+  });
+
+  app.delete('/api/account/link-telegram', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const tgToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const fbUser = fbToken ? await verifyFirebaseUserToken(fbToken) : null;
+    const tgSession = tgToken ? verifyTelegramSessionToken(tgToken) : null;
+    if (!fbUser && !tgSession) {
+      res.status(401).json({ error: 'Потрібна авторизація' });
+      return;
+    }
+    let removed = false;
+    if (fbUser) removed = removeAccountLinkByGoogleUid(fbUser.uid) || removed;
+    if (tgSession) removed = removeAccountLinkByTelegramId(tgSession.id) || removed;
+    res.json({ ok: true, removed });
+  });
+
+  app.post('/api/account/sync-favorites', express.json({ limit: '48kb' }), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fbToken = String(req.header('x-firebase-token') || '').trim();
+    const fbUser = fbToken ? await verifyFirebaseUserToken(fbToken) : null;
+    if (!fbUser) {
+      res.status(401).json({ error: 'Потрібна авторизація Google' });
+      return;
+    }
+    const link = linkByGoogleUid.get(fbUser.uid);
+    if (!link) {
+      res.json({ ok: false, linked: false });
+      return;
+    }
+    const body = req.body as
+      | { favorites?: unknown; fullFavorites?: unknown; myHomeKey?: unknown }
+      | undefined;
+    const savedBot = setTelegramUserFavorites(
+      link.telegramId,
+      sanitizeTelegramFavoritesList(body?.favorites)
+    );
+    const cleanHome =
+      typeof body?.myHomeKey === 'string' && body.myHomeKey.trim()
+        ? body.myHomeKey.trim().slice(0, 160)
+        : null;
+    const fullRec = setTelegramUserFullFavorites(
+      link.telegramId,
+      cleanHome,
+      sanitizeFullFavoritesList(body?.fullFavorites)
+    );
+    res.json({
+      ok: true,
+      linked: true,
+      telegramId: link.telegramId,
+      count: savedBot.length,
+      updatedAt: fullRec.updatedAt,
+    });
   });
 
   const telegramBotStatus = initTelegramBot({
@@ -1086,6 +1658,12 @@ async function startServer() {
     getDpemPayload: () => fetchDpemPayload(false),
     getUserFavorites: getTelegramUserFavorites,
     toggleUserFavoriteQueue: toggleTelegramUserFavoriteQueue,
+    completeAccountLink: completeAccountLinkFromBot,
+    getLinkedAccountInfo: (tgUserId: number) => {
+      const link = linkByTelegramId.get(tgUserId);
+      return link ? { googleEmail: link.googleEmail, googleName: link.googleName } : null;
+    },
+    unlinkTelegramAccount: removeAccountLinkByTelegramId,
   });
 
   app.get('/api/auth/telegram/config', (_req, res) => {

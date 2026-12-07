@@ -15,10 +15,32 @@ import {
 } from './types';
 import { normalizeStreet } from './parser';
 
-export type AnalyticsWindow = '7d' | '30d';
+export type AnalyticsWindow = '7d' | '30d' | string;
+
+export interface AvailableMonthOption {
+  monthKey: string; // YYYY-MM
+  label: string;
+  daysCount: number;
+}
+
+export const QUEUE_PAIRS: Array<{
+  group: number;
+  label: string;
+  subqueues: [SubqueueId, SubqueueId];
+}> = [
+  { group: 1, label: '1.1 / 1.2', subqueues: ['1-1', '1-2'] },
+  { group: 2, label: '2.1 / 2.2', subqueues: ['2-1', '2-2'] },
+  { group: 3, label: '3.1 / 3.2', subqueues: ['3-1', '3-2'] },
+  { group: 4, label: '4.1 / 4.2', subqueues: ['4-1', '4-2'] },
+  { group: 5, label: '5.1 / 5.2', subqueues: ['5-1', '5-2'] },
+  { group: 6, label: '6.1 / 6.2', subqueues: ['6-1', '6-2'] },
+];
 
 export interface QueueUnluckyRow {
   queue: SubqueueId;
+  group: number;
+  pairLabel: string;
+  subqueues: [SubqueueId, SubqueueId];
   rank: number;
   totalOffHours: number;
   pureOffHours: number;
@@ -85,10 +107,14 @@ export interface QueuePatternInsight {
 
 export interface ComputedOutageAnalytics {
   window: AnalyticsWindow;
+  periodLabel: string;
   windowDays: number;
   trackedDaysCount: number;
+  totalArchiveDays: number;
+  availableMonths: AvailableMonthOption[];
   daysWithSlotHistory: number;
   unluckyQueues: QueueUnluckyRow[];
+  pairedUnluckyQueues: QueueUnluckyRow[];
   dailySeries: DailyQueuePoint[];
   cityAvgTotalHours: number;
   cityAvgPerDay: number;
@@ -101,8 +127,43 @@ export interface ComputedOutageAnalytics {
 }
 
 const LS_ANALYTICS_ARCHIVE = 'dpem_analytics_archive_30d_v1';
-const MAX_ARCHIVE_DAYS = 35;
+const MAX_ARCHIVE_DAYS = 400;
 const MAX_ARCHIVE_INCIDENTS = 400;
+
+const UK_MONTHS_NOM = [
+  'Січень',
+  'Лютий',
+  'Березень',
+  'Квітень',
+  'Травень',
+  'Червень',
+  'Липень',
+  'Серпень',
+  'Вересень',
+  'Жовтень',
+  'Листопад',
+  'Грудень',
+];
+
+export function formatMonthKeyUk(monthKey: string): string {
+  const m = monthKey.match(/^(\d{4})-(\d{2})$/);
+  if (!m) return monthKey;
+  const idx = Number(m[2]) - 1;
+  return `${UK_MONTHS_NOM[idx] || m[2]} ${m[1]}`;
+}
+
+function getMonthCalendarDates(monthKey: string): string[] {
+  const m = monthKey.match(/^(\d{4})-(\d{2})$/);
+  if (!m) return [];
+  const year = Number(m[1]);
+  const month = Number(m[2]); // 1..12
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const out: string[] = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    out.push(`${m[1]}-${m[2]}-${String(d).padStart(2, '0')}`);
+  }
+  return out;
+}
 
 export function toIsoDateLocal(d: Date): string {
   const y = d.getFullYear();
@@ -170,7 +231,7 @@ export function snapshotFromSchedule(
       queuePossibleHours,
       ...(Object.keys(queueOffSlotMask).length > 0 ? { queueOffSlotMask } : {}),
       source,
-      updatedAt: day.savedAt || nowIso,
+      updatedAt: nowIso,
     });
   }
 
@@ -343,7 +404,6 @@ export function computeOutageAnalytics(params: {
     assignmentHistory,
   } = params;
 
-  const windowDays = window === '7d' ? 7 : 30;
   const liveSnapshots = snapshotFromSchedule(scheduleByDate, 'live');
   const merged = mergeAnalyticsArchives(archive, {
     updatedAt: new Date().toISOString(),
@@ -352,35 +412,68 @@ export function computeOutageAnalytics(params: {
   });
 
   const daysByDate = new Map<string, ArchivedDaySnapshot>();
+  const monthCounts = new Map<string, number>();
   for (const d of merged.days) {
     daysByDate.set(d.date, d);
+    const ym = d.date.slice(0, 7);
+    monthCounts.set(ym, (monthCounts.get(ym) || 0) + 1);
   }
 
+  const availableMonths: AvailableMonthOption[] = [...monthCounts.entries()]
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .map(([monthKey, daysCount]) => ({
+      monthKey,
+      label: formatMonthKeyUk(monthKey),
+      daysCount,
+    }));
+
   const todayIso = toIsoDateLocal(new Date());
-  // Anchor window to today (or latest date if tomorrow is already published, still include today + past)
-  const windowDates = getWindowDates(windowDays, todayIso);
-  // Also include tomorrow if published and inside scheduleByDate? Keep clean calendar window ending today,
-  // or if no today yet but archived dates exist (e.g. seed date), anchor to latest archived date!
-  const hasAnyInTodayWindow = windowDates.some((dt) => daysByDate.has(dt));
-  const effectiveDates =
-    hasAnyInTodayWindow || merged.days.length === 0
-      ? windowDates
-      : getWindowDates(windowDays, merged.days[merged.days.length - 1].date);
+  const isCalendarMonth = /^\d{4}-\d{2}$/.test(window);
+  let effectiveDates: string[];
+  let windowDays: number;
+  let periodLabel: string;
+
+  if (isCalendarMonth) {
+    effectiveDates = getMonthCalendarDates(window);
+    windowDays = effectiveDates.length || 30;
+    periodLabel = formatMonthKeyUk(window);
+  } else {
+    windowDays = window === '7d' ? 7 : 30;
+    periodLabel = window === '7d' ? 'останні 7 днів (тиждень)' : 'останні 30 днів';
+    const windowDates = getWindowDates(windowDays, todayIso);
+    const hasAnyInTodayWindow = windowDates.some((dt) => daysByDate.has(dt));
+    effectiveDates =
+      hasAnyInTodayWindow || merged.days.length === 0
+        ? windowDates
+        : getWindowDates(windowDays, merged.days[merged.days.length - 1].date);
+  }
 
   const effectiveDateSet = new Set(effectiveDates);
 
-  // 1. Build daily series + per-queue totals
-  const pureOffTotals: Record<SubqueueId, number> = {} as Record<SubqueueId, number>;
-  const switchOffTotals: Record<SubqueueId, number> = {} as Record<SubqueueId, number>;
-  const maxDayByQueue: Record<SubqueueId, number> = {} as Record<SubqueueId, number>;
-  const daysWithDataByQueue: Record<SubqueueId, number> = {} as Record<SubqueueId, number>;
+  // 1. Build daily series + per-queue totals (strictly red 'off' slots, unified per queue pair X.1/X.2 & cleanly rounded)
+  const pairPureTotals: Record<number, number> = {};
+  const pairSwitchOffTotals: Record<number, number> = {};
+  const pairMaxDay: Record<number, number> = {};
+  const pairDaysWithData: Record<number, number> = {};
 
-  for (const q of SUBQUEUES) {
-    pureOffTotals[q] = 0;
-    switchOffTotals[q] = 0;
-    maxDayByQueue[q] = 0;
-    daysWithDataByQueue[q] = 0;
+  for (const pair of QUEUE_PAIRS) {
+    pairPureTotals[pair.group] = 0;
+    pairSwitchOffTotals[pair.group] = 0;
+    pairMaxDay[pair.group] = 0;
+    pairDaysWithData[pair.group] = 0;
   }
+
+  const readPureRedHours = (snap: ArchivedDaySnapshot, q: SubqueueId): number => {
+    const mask = snap.queueOffSlotMask?.[q];
+    if (mask && mask.length >= 48) {
+      let redSlots = 0;
+      for (let i = 0; i < 48; i++) {
+        if (mask[i] === '1') redSlots++;
+      }
+      return redSlots * 0.5;
+    }
+    return snap.queueOffHours[q] ?? 0;
+  };
 
   let trackedDaysCount = 0;
   const dailySeries: DailyQueuePoint[] = effectiveDates.map((date) => {
@@ -406,18 +499,26 @@ export function computeOutageAnalytics(params: {
     let maxH = -Infinity;
     let minH = Infinity;
 
-    for (const q of SUBQUEUES) {
-      const pure = snap.queueOffHours[q] ?? 0;
-      const swOff = snap.queueSwitchOffHours[q] ?? 0;
-      const total = includeSwitches ? pure + swOff : pure;
-      byQueue[q] = Number(total.toFixed(1));
-      pureOffTotals[q] += pure;
-      switchOffTotals[q] += swOff;
-      if (total > maxDayByQueue[q]) maxDayByQueue[q] = total;
-      daysWithDataByQueue[q] += 1;
-      sum += total;
-      if (total > maxH) maxH = total;
-      if (total < minH) minH = total;
+    for (const pair of QUEUE_PAIRS) {
+      const [q1, q2] = pair.subqueues;
+      // Paired subqueues (e.g. 4-I and 4-II) always move together as one main queue in the chart
+      const pure1 = readPureRedHours(snap, q1);
+      const pure2 = readPureRedHours(snap, q2);
+      const pairDayExact = (pure1 + pure2) / 2;
+      const pairDayRounded = Math.round(pairDayExact);
+      const swOffPair = ((snap.queueSwitchOffHours[q1] ?? 0) + (snap.queueSwitchOffHours[q2] ?? 0)) / 2;
+
+      byQueue[q1] = pairDayRounded;
+      byQueue[q2] = pairDayRounded;
+
+      pairPureTotals[pair.group] += pairDayExact;
+      pairSwitchOffTotals[pair.group] += swOffPair;
+      if (pairDayExact > pairMaxDay[pair.group]) pairMaxDay[pair.group] = pairDayExact;
+      pairDaysWithData[pair.group] += 1;
+
+      sum += pairDayExact;
+      if (pairDayRounded > maxH) maxH = pairDayRounded;
+      if (pairDayRounded < minH) minH = pairDayRounded;
     }
 
     return {
@@ -425,47 +526,58 @@ export function computeOutageAnalytics(params: {
       shortLabel: formatShortDateUk(date),
       fullLabel: formatFullDateUk(date),
       hasData: true,
-      cityAvgHours: Number((sum / SUBQUEUES.length).toFixed(1)),
-      maxQueueHours: Number((Number.isFinite(maxH) ? maxH : 0).toFixed(1)),
-      minQueueHours: Number((Number.isFinite(minH) ? minH : 0).toFixed(1)),
+      cityAvgHours: Number((sum / QUEUE_PAIRS.length).toFixed(1)),
+      maxQueueHours: Number.isFinite(maxH) ? maxH : 0,
+      minQueueHours: Number.isFinite(minH) ? minH : 0,
       byQueue,
     };
   });
 
-  const rawQueueRows = SUBQUEUES.map((q) => {
-    const pure = Number(pureOffTotals[q].toFixed(1));
-    const swOff = Number(switchOffTotals[q].toFixed(1));
-    const total = Number((includeSwitches ? pure + swOff : pure).toFixed(1));
-    const daysCnt = daysWithDataByQueue[q];
+  const rawPairRows = QUEUE_PAIRS.map((pair) => {
+    const exactPure = pairPureTotals[pair.group];
+    const total = Math.round(exactPure);
+    const swOff = Math.round(pairSwitchOffTotals[pair.group]);
+    const daysCnt = pairDaysWithData[pair.group];
     return {
-      queue: q,
+      queue: pair.subqueues[0],
+      group: pair.group,
+      pairLabel: pair.label,
+      subqueues: pair.subqueues,
       totalOffHours: total,
-      pureOffHours: pure,
+      pureOffHours: total,
       switchOffHours: swOff,
-      avgHoursPerDay: daysCnt > 0 ? Number((total / daysCnt).toFixed(1)) : 0,
-      maxDayHours: Number(maxDayByQueue[q].toFixed(1)),
+      avgHoursPerDay: daysCnt > 0 ? Number((exactPure / daysCnt).toFixed(1)) : 0,
+      maxDayHours: Math.round(pairMaxDay[pair.group]),
       daysWithData: daysCnt,
     };
   });
 
-  const cityAvgTotalHours =
-    rawQueueRows.length > 0
-      ? Number(
-          (
-            rawQueueRows.reduce((acc, r) => acc + r.totalOffHours, 0) / rawQueueRows.length
-          ).toFixed(1)
-        )
+  const cityAvgTotalExact =
+    rawPairRows.length > 0
+      ? rawPairRows.reduce((acc, r) => acc + r.totalOffHours, 0) / rawPairRows.length
       : 0;
+  const cityAvgTotalHours = Math.round(cityAvgTotalExact);
   const cityAvgPerDay =
-    trackedDaysCount > 0 ? Number((cityAvgTotalHours / trackedDaysCount).toFixed(1)) : 0;
+    trackedDaysCount > 0 ? Number((cityAvgTotalExact / trackedDaysCount).toFixed(1)) : 0;
 
-  const unluckyQueues: QueueUnluckyRow[] = [...rawQueueRows]
-    .sort((a, b) => b.totalOffHours - a.totalOffHours || a.queue.localeCompare(b.queue))
+  const pairedUnluckyQueues: QueueUnluckyRow[] = [...rawPairRows]
+    .sort((a, b) => b.totalOffHours - a.totalOffHours || a.group - b.group)
     .map((r, idx) => ({
       ...r,
       rank: idx + 1,
-      deltaFromMeanHours: Number((r.totalOffHours - cityAvgTotalHours).toFixed(1)),
+      deltaFromMeanHours: Math.round(r.totalOffHours - cityAvgTotalHours),
     }));
+
+  // Mirror paired totals onto all 12 subqueue entries so X.1 and X.2 always match identically everywhere
+  const unluckyQueues: QueueUnluckyRow[] = [];
+  for (const pRow of pairedUnluckyQueues) {
+    for (const sub of pRow.subqueues) {
+      unluckyQueues.push({
+        ...pRow,
+        queue: sub,
+      });
+    }
+  }
 
   const queueTotalMap = new Map<SubqueueId, number>();
   for (const r of unluckyQueues) {
@@ -656,10 +768,8 @@ export function computeOutageAnalytics(params: {
       const queues = [...acc.queues].sort();
       const avgOffHoursPeriod =
         queues.length > 0
-          ? Number(
-              (
-                queues.reduce((sum, q) => sum + (queueTotalMap.get(q) || 0), 0) / queues.length
-              ).toFixed(1)
+          ? Math.round(
+              queues.reduce((sum, q) => sum + (queueTotalMap.get(q) || 0), 0) / queues.length
             )
           : 0;
       const avgOffHoursPerDay =
@@ -707,10 +817,8 @@ export function computeOutageAnalytics(params: {
       const queues = [...z.queues].sort();
       const avgOffHoursPeriod =
         queues.length > 0
-          ? Number(
-              (
-                queues.reduce((sum, q) => sum + (queueTotalMap.get(q) || 0), 0) / queues.length
-              ).toFixed(1)
+          ? Math.round(
+              queues.reduce((sum, q) => sum + (queueTotalMap.get(q) || 0), 0) / queues.length
             )
           : 0;
       const avgOffHoursPerDay =
@@ -771,11 +879,8 @@ export function computeOutageAnalytics(params: {
   };
   const currentKyivHour = getCurrentKyivHour();
 
-  const isMaskCharOff = (ch: string): boolean => {
-    if (ch === '1') return true;
-    if (includeSwitches && ch === '2') return true;
-    return false;
-  };
+  // Strictly count ONLY red ('off' = mask char '1'), never yellow/orange switching or possible slots
+  const isMaskCharOff = (ch: string): boolean => ch === '1';
 
   const extractContiguousWindows = (
     hourlyPct: number[],
@@ -925,15 +1030,22 @@ export function computeOutageAnalytics(params: {
 
   return {
     window,
+    periodLabel,
     windowDays,
     trackedDaysCount,
+    totalArchiveDays: merged.days.length,
+    availableMonths,
     daysWithSlotHistory,
     unluckyQueues,
+    pairedUnluckyQueues,
     dailySeries,
     cityAvgTotalHours,
     cityAvgPerDay,
-    mostUnlucky: unluckyQueues[0] || null,
-    mostStable: unluckyQueues.length > 0 ? unluckyQueues[unluckyQueues.length - 1] : null,
+    mostUnlucky: pairedUnluckyQueues[0] || null,
+    mostStable:
+      pairedUnluckyQueues.length > 0
+        ? pairedUnluckyQueues[pairedUnluckyQueues.length - 1]
+        : null,
     streetHotspots,
     zoneHotspots,
     totalIncidentsInWindow,

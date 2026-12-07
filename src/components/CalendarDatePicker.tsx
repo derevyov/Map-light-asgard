@@ -9,6 +9,7 @@ interface CalendarDatePickerProps {
   allowForecast?: boolean;
   isForecastDate?: boolean;
   maxForecastDays?: number;
+  compact?: boolean;
 }
 
 const MONTHS_UK = [
@@ -58,9 +59,17 @@ function toIsoDate(year: number, month: number, day: number): string {
   return `${year}-${m}-${d}`;
 }
 
-function formatButtonDate(iso: string): string {
+function getTodayIsoLocal(): string {
+  const now = new Date();
+  return toIsoDate(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function formatButtonDateParts(iso: string): { dayMonth: string; year: string } {
   const { year, month, day } = parseIsoDate(iso);
-  return `${String(day).padStart(2, '0')} ${MONTHS_SHORT_UK[month] || ''} ${year}`;
+  return {
+    dayMonth: `${String(day).padStart(2, '0')} ${MONTHS_SHORT_UK[month] || ''}`,
+    year: String(year),
+  };
 }
 
 export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
@@ -70,6 +79,7 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
   allowForecast = false,
   isForecastDate = false,
   maxForecastDays = 180,
+  compact = false,
 }) => {
   const [open, setOpen] = useState(false);
   const initial = parseIsoDate(selectedDate);
@@ -77,11 +87,13 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
   const [viewMonth, setViewMonth] = useState(initial.month);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
+  const todayIso = getTodayIsoLocal();
   const availableSet = useMemo(() => new Set(availableDates), [availableDates]);
-  const latestDate = availableDates[0] || selectedDate;
+  const latestDate = availableDates[0] || todayIso;
+  const forecastBaseDate = latestDate > todayIso ? latestDate : todayIso;
   const maxForecastIso = useMemo(
-    () => addDaysIso(latestDate, maxForecastDays),
-    [latestDate, maxForecastDays]
+    () => addDaysIso(forecastBaseDate, maxForecastDays),
+    [forecastBaseDate, maxForecastDays]
   );
 
   // Sync displayed calendar month when selectedDate changes externally
@@ -148,15 +160,18 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
   );
 
   const isSelectedForecast = isForecastDate || (allowForecast && !availableSet.has(selectedDate));
+  const dateParts = formatButtonDateParts(selectedDate);
 
   return (
-    <div ref={wrapperRef} className="relative">
+    <div ref={wrapperRef} className="relative shrink-0">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-label="Вибір дати графіка у календарі"
         aria-expanded={open}
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs font-medium transition-colors whitespace-nowrap ${
+        className={`inline-flex items-center gap-1 sm:gap-1.5 ${
+          compact ? 'px-2 py-1' : 'px-2.5 py-1'
+        } rounded border text-xs font-medium transition-colors whitespace-nowrap ${
           isSelectedForecast
             ? 'bg-violet-50 dark:bg-violet-950/60 border-violet-500 text-violet-800 dark:text-violet-200'
             : open
@@ -169,7 +184,10 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
         ) : (
           <CalendarIcon className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
         )}
-        <span className="font-mono tabular-nums">{formatButtonDate(selectedDate)}</span>
+        <span className="font-mono tabular-nums">
+          {dateParts.dayMonth}
+          <span className={compact ? 'hidden sm:inline' : ''}> {dateParts.year}</span>
+        </span>
         {isSelectedForecast && (
           <span className="text-[10px] font-semibold px-1 py-0.5 rounded bg-violet-600 text-white leading-none">
             Прогноз
@@ -181,7 +199,7 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
         <div
           role="dialog"
           aria-label="Календар графіків ДПЕМ та прогнозу"
-          className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:right-0 md:left-0 md:right-auto sm:top-full sm:mt-1.5 z-[2500] sm:w-[292px] bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl p-3 text-xs text-slate-900 dark:text-slate-100"
+          className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:left-0 sm:top-full sm:mt-1.5 z-[2500] sm:w-[296px] bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl p-3 text-xs text-slate-900 dark:text-slate-100"
         >
           {/* Month Navigation */}
           <div className="flex items-center justify-between gap-2 mb-2.5">
@@ -237,11 +255,12 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
               }
 
               const hasData = availableSet.has(cell.iso);
-              const deltaFromLatest = daysBetweenIso(latestDate, cell.iso);
+              const deltaFromLatest = daysBetweenIso(forecastBaseDate, cell.iso);
               const isForecastable =
                 allowForecast && !hasData && cell.iso <= maxForecastIso && deltaFromLatest >= -30;
               const isClickable = hasData || isForecastable;
               const isSelected = cell.iso === selectedDate;
+              const isToday = cell.iso === todayIso;
               const isLatest = cell.iso === latestDate;
 
               return (
@@ -255,11 +274,11 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
                   }}
                   title={
                     hasData
-                      ? `Офіційний графік ДПЕМ за ${cell.iso}`
+                      ? `Офіційний графік ДПЕМ за ${cell.iso}${isToday ? ' (Сьогодні)' : ''}`
                       : isForecastable
-                      ? `Прогноз графіка за ${cell.iso} (${
+                      ? `Прогноз графіка за ${cell.iso}${isToday ? ' (Сьогодні)' : ''} (${
                           deltaFromLatest >= 0 ? `+${deltaFromLatest}` : deltaFromLatest
-                        } дн. від ${latestDate})`
+                        } дн.)`
                       : `Немає даних за ${cell.iso}`
                   }
                   className={`relative h-8 rounded flex flex-col items-center justify-center font-mono text-xs transition-colors ${
@@ -272,7 +291,13 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
                       : isForecastable
                       ? 'bg-violet-50/40 dark:bg-violet-950/20 hover:bg-violet-100 dark:hover:bg-violet-900/50 text-slate-700 dark:text-slate-300 border border-dashed border-violet-300/60 dark:border-violet-800/50'
                       : 'text-slate-400 dark:text-slate-600 opacity-35 cursor-not-allowed'
-                  } ${isLatest && !isSelected ? 'ring-1 ring-emerald-500/80' : ''}`}
+                  } ${
+                    isToday && !isSelected
+                      ? 'ring-2 ring-sky-500/80'
+                      : isLatest && !isSelected
+                      ? 'ring-1 ring-emerald-500/80'
+                      : ''
+                  }`}
                 >
                   <span>{cell.day}</span>
                   {hasData ? (
@@ -309,26 +334,38 @@ export const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
 
           {/* Footer: Quick jumps */}
           <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-            {latestDate && (
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => {
-                  onSelectDate(latestDate);
+                  onSelectDate(todayIso);
                   setOpen(false);
                 }}
-                className="px-2 py-1 rounded bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 font-semibold transition-colors"
+                className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-semibold transition-colors"
               >
-                Офіц. ({latestDate.slice(5)})
+                Сьогодні
               </button>
-            )}
-            {allowForecast && latestDate && (
+              {latestDate && latestDate !== todayIso && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectDate(latestDate);
+                    setOpen(false);
+                  }}
+                  className="px-1.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 font-semibold transition-colors"
+                >
+                  Офіц. ({latestDate.slice(5)})
+                </button>
+              )}
+            </div>
+            {allowForecast && (
               <div className="flex items-center gap-1">
                 {[7, 14, 30].map((d) => (
                   <button
                     key={d}
                     type="button"
                     onClick={() => {
-                      onSelectDate(addDaysIso(latestDate, d));
+                      onSelectDate(addDaysIso(todayIso, d));
                       setOpen(false);
                     }}
                     className="px-1.5 py-1 rounded bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-violet-700 dark:text-violet-300 font-mono font-semibold transition-colors"

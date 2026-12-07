@@ -497,6 +497,11 @@
           "type": "array",
           "description": "Optional bounded list (0..30) of compact pipe-delimited favorite address records synced across the user's devices."
         },
+        "linkedTelegram": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional pipe-delimited signed Telegram account link proof ('tgId|username|firstName|hmacProof') for cross-surface sync with Telegram Bot and Mini App."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
